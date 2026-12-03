@@ -1,0 +1,19 @@
+services:
+  citelens:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - CITELENS_DATA_DIR=/app/data
+      - CITELENS_ALLOW_LOCAL_LLM=${CITELENS_ALLOW_LOCAL_LLM:-0}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+    volumes:
+      - citelens_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  citelens_data:
