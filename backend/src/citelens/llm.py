@@ -179,16 +179,21 @@ def synthesize_extractive_answer(query: str, retrieved_chunks: list[dict[str, An
     return "### Grounded Evidence\n\n" + "\n".join(bullet_lines)
 
 
-async def stream_chat_answer(
-    query: str,
-    retrieved_chunks: list[dict[str, Any]],
+CHAT_SYSTEM_PROMPT = (
+    "You are CiteLens, a rigorous research assistant. Answer the user's question using ONLY "
+    "the provided PDF source passages. Every substantive sentence MUST end with an inline "
+    "citation matching the exact passage label, e.g. [p.2 · #5]. Do not invent facts or invert "
+    "empirical results. If the passages do not answer the question, state so clearly."
+)
+
+
+def resolve_llm_config(
     *,
-    history: list[dict[str, str]] | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
-) -> tuple[str, AsyncIterator[str]]:
-    """Return (mode, async_token_iterator) using OpenAI-compatible streaming or extractive fallback."""
+) -> tuple[bool, str, str, str]:
+    """Resolve (use_remote, endpoint_base, api_key, model) with SSRF and credential-isolation guards."""
     env_base = (os.environ.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
     caller_base = (base_url or "").strip().rstrip("/")
     caller_key = (api_key or "").strip()
@@ -207,6 +212,25 @@ async def stream_chat_answer(
         resolved_base = validate_base_url(resolved_base)
 
     use_remote = bool(resolved_key or resolved_base)
+    endpoint_base = resolved_base or DEFAULT_OPENAI_BASE_URL
+    return use_remote, endpoint_base, resolved_key, resolved_model
+
+
+async def stream_chat_answer(
+    query: str,
+    retrieved_chunks: list[dict[str, Any]],
+    *,
+    history: list[dict[str, str]] | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> tuple[str, AsyncIterator[str]]:
+    """Return (mode, async_token_iterator) using OpenAI-compatible streaming or extractive fallback."""
+    use_remote, endpoint_base, resolved_key, resolved_model = resolve_llm_config(
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+    )
 
     if not use_remote:
         answer = synthesize_extractive_answer(query, retrieved_chunks)
@@ -220,15 +244,9 @@ async def stream_chat_answer(
 
         return "extractive", _extractive_stream()
 
-    endpoint_base = resolved_base or DEFAULT_OPENAI_BASE_URL
     url = f"{endpoint_base}/chat/completions"
 
-    system_prompt = (
-        "You are CiteLens, a rigorous research assistant. Answer the user's question using ONLY "
-        "the provided PDF source passages. Every substantive sentence MUST end with an inline "
-        "citation matching the exact passage label, e.g. [p.2 · #5]. Do not invent facts or invert "
-        "empirical results. If the passages do not answer the question, state so clearly."
-    )
+    system_prompt = CHAT_SYSTEM_PROMPT
     context_block = _build_context_block(retrieved_chunks)
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
     if history:

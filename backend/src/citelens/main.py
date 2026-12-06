@@ -17,8 +17,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .llm import generate_studio, stream_chat_answer, validate_base_url
+from .context_meter import compute_context_telemetry
+from .llm import CHAT_SYSTEM_PROMPT, generate_studio, stream_chat_answer, validate_base_url
+from .mcp_server import build_mcp_config
 from .pdf_parser import MAX_PDF_BYTES, PDFValidationError, parse_pdf_bytes
+from .research import clamp_subqueries, execute_research_pipeline
 from .store import CiteLensStore
 from .verifier import verify_answer
 
@@ -45,6 +48,17 @@ class StudioGenerateRequest(BaseModel):
     mode: Literal["summary", "flashcards", "outline"] = "summary"
 
 
+class ResearchRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    doc_id: str | None = None
+    scope: Literal["current", "all"] = "current"
+    max_subqueries: int = 3
+    top_k_per_hop: int = Field(default=4, ge=1, le=12)
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+
+
 def _sse_event(event: str, payload: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
@@ -63,7 +77,7 @@ def create_app(
 
     application = FastAPI(
         title="CiteLens API",
-        version="0.1.0",
+        version="0.2.0",
         description="Local NotebookLM & Verifiable PDF Research Workspace",
         lifespan=lifespan,
     )
@@ -178,12 +192,19 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         retrieved = await run_in_threadpool(store.search_hybrid, req.doc_id, query, req.top_k)
+        history_dicts = [h.model_dump() for h in req.history]
+        telemetry = compute_context_telemetry(
+            CHAT_SYSTEM_PROMPT,
+            retrieved,
+            history_dicts,
+            query,
+        )
 
         try:
             mode, token_stream = await stream_chat_answer(
                 query,
                 retrieved,
-                history=[h.model_dump() for h in req.history],
+                history=history_dicts,
                 api_key=req.api_key,
                 base_url=req.base_url,
                 model=req.model,
@@ -193,6 +214,7 @@ def create_app(
 
         async def event_generator() -> AsyncIterator[str]:
             yield _sse_event("retrieval", {"doc_id": req.doc_id, "chunks": retrieved})
+            yield _sse_event("context_telemetry", telemetry)
 
             tokens: list[str] = []
             try:
@@ -226,6 +248,66 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @application.post("/api/research/stream")
+    async def research_stream(req: ResearchRequest) -> StreamingResponse:
+        query = req.query.strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+        if req.scope == "current":
+            if not req.doc_id:
+                raise HTTPException(status_code=400, detail="doc_id is required when scope='current'.")
+            doc = await run_in_threadpool(store.get_document, req.doc_id)
+            if not doc:
+                raise HTTPException(status_code=404, detail="Document not found.")
+        else:
+            doc_count = await run_in_threadpool(store.count_documents)
+            if doc_count == 0:
+                raise HTTPException(status_code=404, detail="No indexed documents available.")
+
+        if req.llm_base_url:
+            try:
+                validate_base_url(req.llm_base_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        clamped_subqueries = clamp_subqueries(req.max_subqueries)
+
+        async def event_generator() -> AsyncIterator[str]:
+            try:
+                async for evt_name, payload in execute_research_pipeline(
+                    store,
+                    query=query,
+                    doc_id=req.doc_id,
+                    scope=req.scope,
+                    max_subqueries=clamped_subqueries,
+                    top_k_per_hop=req.top_k_per_hop,
+                    llm_base_url=req.llm_base_url,
+                    llm_api_key=req.llm_api_key,
+                    llm_model=req.llm_model,
+                ):
+                    yield _sse_event(evt_name, payload)
+            except Exception:
+                logger.exception("Research stream failed for scope=%s doc_id=%s", req.scope, req.doc_id)
+                yield _sse_event(
+                    "error",
+                    {"message": "Research pipeline failed; please verify inputs and model settings."},
+                )
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @application.get("/api/mcp/config")
+    async def mcp_config() -> dict[str, Any]:
+        return build_mcp_config(data_dir=store.data_dir)
 
     @application.post("/api/studio/generate")
     async def studio_generate(req: StudioGenerateRequest) -> dict[str, Any]:

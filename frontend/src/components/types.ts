@@ -11,11 +11,61 @@ export interface DocumentInfo {
   suggested_questions?: string[];
 }
 
+export type ChatMode = 'qa' | 'deep_research';
+export type SearchScope = 'current' | 'all';
+
+export interface ContextTelemetry {
+  max_tokens: number;
+  total_tokens: number;
+  system_tokens: number;
+  evidence_tokens: number;
+  history_tokens: number;
+  query_tokens: number;
+  utilization_pct: number; // 0..100
+  prefix_cache_status: string; // e.g. 'stable' | 'warm' | 'cold'
+  context_rot_risk: 'low' | 'medium' | 'high' | string;
+  evicted_chunks?: number;
+  retained_chunks?: number;
+  history_turns?: number;
+  notes?: string;
+}
+
+export interface ResearchPlanEvent {
+  query: string;
+  sub_queries: string[];
+  scope?: SearchScope | string;
+  doc_count?: number;
+  strategy?: string;
+}
+
+export interface ResearchHopEvent {
+  hop_index: number; // 1-based
+  sub_query: string;
+  status: 'running' | 'completed' | 'failed';
+  hits: number;
+  latency_ms?: number;
+  doc_ids?: string[];
+  top_score?: number;
+}
+
+export interface McpConfigResponse {
+  server_name?: string;
+  transport?: string;
+  command?: string;
+  args?: string[];
+  config: Record<string, unknown>;
+  tools?: Array<{ name: string; description?: string }>;
+}
+
 export interface EvidenceChunk {
   chunk_id: number;
   page: number;
   text: string;
   bbox: NormalizedBBox;
+  doc_id?: string;
+  doc_title?: string;
+  filename?: string;
+  hop_index?: number;
   bm25_rank?: number;
   dense_rank?: number;
   rrf_score?: number;
@@ -48,6 +98,11 @@ export interface ChatMessage {
   content: string;
   timestamp: number;
   isStreaming?: boolean;
+  mode?: ChatMode;
+  scope?: SearchScope;
+  researchPlan?: ResearchPlanEvent;
+  researchHops?: ResearchHopEvent[];
+  contextTelemetry?: ContextTelemetry;
   evidence?: EvidenceChunk[];
   audit?: GroundingAudit;
   error?: string;

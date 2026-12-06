@@ -1,10 +1,15 @@
 import type {
+  ContextTelemetry,
   DocumentInfo,
   EvidenceChunk,
   GroundingAudit,
   GroundingSentence,
   LLMSettings,
+  McpConfigResponse,
   NormalizedBBox,
+  ResearchHopEvent,
+  ResearchPlanEvent,
+  SearchScope,
   StudioFlashcard,
   StudioMode,
   StudioOutlineResult,
@@ -100,6 +105,19 @@ export function normalizeChunk(raw: Record<string, unknown>, fallbackIndex = 0):
     page: Math.max(1, Number(raw.page ?? raw.page_num ?? raw.page_number ?? 1)),
     text: String(raw.text ?? raw.content ?? raw.snippet ?? ''),
     bbox: normalizeBBox(raw.bbox ?? raw.box ?? raw.rect),
+    doc_id: raw.doc_id ? String(raw.doc_id) : undefined,
+    doc_title: raw.doc_title
+      ? String(raw.doc_title)
+      : raw.document_title
+        ? String(raw.document_title)
+        : raw.title
+          ? String(raw.title)
+          : undefined,
+    filename: raw.filename ? String(raw.filename) : undefined,
+    hop_index:
+      raw.hop_index !== undefined && raw.hop_index !== null
+        ? Number(raw.hop_index)
+        : undefined,
     bm25_rank: raw.bm25_rank !== undefined && raw.bm25_rank !== null ? Number(raw.bm25_rank) : undefined,
     dense_rank: raw.dense_rank !== undefined && raw.dense_rank !== null ? Number(raw.dense_rank) : undefined,
     rrf_score:
@@ -278,11 +296,224 @@ function buildLLMConfigPayload(settings: LLMSettings): Record<string, unknown> |
   };
 }
 
+export function normalizeContextTelemetry(raw: Record<string, unknown>): ContextTelemetry {
+  const breakdown =
+    raw.breakdown && typeof raw.breakdown === 'object'
+      ? (raw.breakdown as Record<string, unknown>)
+      : raw.tokens && typeof raw.tokens === 'object'
+        ? (raw.tokens as Record<string, unknown>)
+        : {};
+
+  const systemTokens = Math.max(
+    0,
+    Number(raw.system_tokens ?? breakdown.system ?? breakdown.system_tokens ?? 0),
+  );
+  const evidenceTokens = Math.max(
+    0,
+    Number(
+      raw.evidence_tokens ??
+        raw.context_tokens ??
+        breakdown.evidence ??
+        breakdown.evidence_tokens ??
+        0,
+    ),
+  );
+  const historyTokens = Math.max(
+    0,
+    Number(raw.history_tokens ?? breakdown.history ?? breakdown.history_tokens ?? 0),
+  );
+  const queryTokens = Math.max(
+    0,
+    Number(raw.query_tokens ?? breakdown.query ?? breakdown.query_tokens ?? 0),
+  );
+
+  const computedTotal = systemTokens + evidenceTokens + historyTokens + queryTokens;
+  const totalTokens = Math.max(
+    0,
+    Number(raw.total_tokens ?? raw.used_tokens ?? computedTotal),
+  );
+  const maxTokens = Math.max(
+    1,
+    Number(raw.max_tokens ?? raw.budget_tokens ?? raw.context_window ?? 8192),
+  );
+
+  let utilizationPct: number;
+  if (raw.utilization_pct !== undefined && raw.utilization_pct !== null) {
+    utilizationPct = Number(raw.utilization_pct);
+  } else if (raw.utilization !== undefined && raw.utilization !== null) {
+    const u = Number(raw.utilization);
+    utilizationPct = u <= 1 ? u * 100 : u;
+  } else {
+    utilizationPct = (totalTokens / maxTokens) * 100;
+  }
+  utilizationPct = Math.max(0, Math.min(100, Math.round(utilizationPct * 10) / 10));
+
+  const prefixRaw = raw.prefix_cache_status ?? raw.prefix_cache ?? raw.cache_status;
+  const prefixCacheStatus =
+    typeof prefixRaw === 'boolean'
+      ? prefixRaw
+        ? 'stable'
+        : 'cold'
+      : String(prefixRaw ?? 'stable');
+
+  const rotRaw = raw.context_rot_risk ?? raw.context_rot ?? raw.rot_risk;
+  let contextRotRisk = 'low';
+  if (rotRaw !== undefined && rotRaw !== null) {
+    contextRotRisk = String(rotRaw).toLowerCase();
+  } else if (utilizationPct >= 75) {
+    contextRotRisk = 'high';
+  } else if (utilizationPct >= 45) {
+    contextRotRisk = 'medium';
+  }
+
+  return {
+    max_tokens: maxTokens,
+    total_tokens: totalTokens,
+    system_tokens: systemTokens,
+    evidence_tokens: evidenceTokens,
+    history_tokens: historyTokens,
+    query_tokens: queryTokens,
+    utilization_pct: utilizationPct,
+    prefix_cache_status: prefixCacheStatus,
+    context_rot_risk: contextRotRisk,
+    evicted_chunks:
+      raw.evicted_chunks !== undefined && raw.evicted_chunks !== null
+        ? Number(raw.evicted_chunks)
+        : undefined,
+    retained_chunks:
+      raw.retained_chunks !== undefined && raw.retained_chunks !== null
+        ? Number(raw.retained_chunks)
+        : undefined,
+    history_turns:
+      raw.history_turns !== undefined && raw.history_turns !== null
+        ? Number(raw.history_turns)
+        : undefined,
+    notes: raw.notes ? String(raw.notes) : undefined,
+  };
+}
+
+export function normalizeResearchPlan(raw: Record<string, unknown>): ResearchPlanEvent {
+  const rawSubs = Array.isArray(raw.sub_queries)
+    ? raw.sub_queries
+    : Array.isArray(raw.steps)
+      ? raw.steps
+      : Array.isArray(raw.queries)
+        ? raw.queries
+        : [];
+  const subQueries = rawSubs
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        return String(obj.sub_query ?? obj.query ?? obj.text ?? '');
+      }
+      return '';
+    })
+    .filter(Boolean);
+
+  return {
+    query: String(raw.query ?? raw.original_query ?? ''),
+    sub_queries: subQueries,
+    scope: raw.scope ? String(raw.scope) : undefined,
+    doc_count:
+      raw.doc_count !== undefined && raw.doc_count !== null
+        ? Number(raw.doc_count)
+        : Array.isArray(raw.doc_ids)
+          ? raw.doc_ids.length
+          : undefined,
+    strategy: raw.strategy ? String(raw.strategy) : undefined,
+  };
+}
+
+export function normalizeResearchHop(
+  raw: Record<string, unknown>,
+  fallbackIndex = 1,
+): ResearchHopEvent {
+  const rawIdx = raw.hop_index ?? raw.hop ?? raw.step ?? raw.index;
+  const hopIndex =
+    rawIdx !== undefined && rawIdx !== null ? Math.max(1, Number(rawIdx)) : fallbackIndex;
+  const statusRaw = String(raw.status ?? 'completed').toLowerCase();
+  const status: ResearchHopEvent['status'] =
+    statusRaw === 'running' || statusRaw === 'in_progress' || statusRaw === 'started'
+      ? 'running'
+      : statusRaw === 'failed' || statusRaw === 'error'
+        ? 'failed'
+        : 'completed';
+
+  const hits = Number(
+    raw.hits ??
+      raw.hit_count ??
+      raw.chunk_count ??
+      (Array.isArray(raw.chunks) ? raw.chunks.length : 0),
+  );
+
+  return {
+    hop_index: hopIndex,
+    sub_query: String(raw.sub_query ?? raw.query ?? raw.question ?? ''),
+    status,
+    hits: Number.isFinite(hits) ? hits : 0,
+    latency_ms:
+      raw.latency_ms !== undefined && raw.latency_ms !== null
+        ? Math.round(Number(raw.latency_ms))
+        : raw.elapsed_ms !== undefined && raw.elapsed_ms !== null
+          ? Math.round(Number(raw.elapsed_ms))
+          : undefined,
+    doc_ids: Array.isArray(raw.doc_ids) ? raw.doc_ids.map(String) : undefined,
+    top_score:
+      raw.top_score !== undefined && raw.top_score !== null ? Number(raw.top_score) : undefined,
+  };
+}
+
 export interface StreamChatCallbacks {
   onEvidence?: (chunks: EvidenceChunk[]) => void;
+  onContextTelemetry?: (telemetry: ContextTelemetry) => void;
   onToken?: (delta: string) => void;
   onAudit?: (audit: GroundingAudit) => void;
   onDone?: () => void;
+}
+
+export interface StreamDeepResearchCallbacks extends StreamChatCallbacks {
+  onPlan?: (plan: ResearchPlanEvent) => void;
+  onHop?: (hop: ResearchHopEvent) => void;
+}
+
+async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventType: string, dataStr: string) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let currentEvent = 'message';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+
+    let dataLines: string[] = [];
+    for (const line of lines) {
+      if (line === '') {
+        if (dataLines.length > 0) {
+          onEvent(currentEvent, dataLines.join('\n'));
+          dataLines = [];
+          currentEvent = 'message';
+        }
+        continue;
+      }
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      onEvent(currentEvent, dataLines.join('\n'));
+    }
+  }
 }
 
 export async function streamChat(
@@ -340,6 +571,11 @@ export async function streamChat(
         rawEvidence.map((c, idx) => normalizeChunk((c ?? {}) as Record<string, unknown>, idx + 1)),
       );
     }
+    if (data.context_telemetry && typeof data.context_telemetry === 'object') {
+      callbacks.onContextTelemetry?.(
+        normalizeContextTelemetry(data.context_telemetry as Record<string, unknown>),
+      );
+    }
     const answer = String(data.answer ?? data.content ?? data.response ?? '');
     if (answer) callbacks.onToken?.(answer);
     const rawAudit = (data.audit ?? data.grounding ?? data.verification) as
@@ -352,12 +588,6 @@ export async function streamChat(
     return;
   }
 
-  // SSE streaming parser
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let currentEvent = 'message';
-
   const processEvent = (eventType: string, dataStr: string) => {
     const trimmed = dataStr.trim();
     if (!trimmed || trimmed === '[DONE]') return;
@@ -366,7 +596,6 @@ export async function streamChat(
     try {
       payload = JSON.parse(trimmed);
     } catch {
-      // Raw text token
       callbacks.onToken?.(trimmed);
       return;
     }
@@ -381,6 +610,12 @@ export async function streamChat(
 
     if (kind === 'error') {
       throw new Error(String(obj.error ?? obj.message ?? 'Streaming error'));
+    }
+
+    if (kind === 'context_telemetry' || kind === 'telemetry' || kind === 'context_budget') {
+      const telemetryObj = (obj.context_telemetry ?? obj.telemetry ?? obj) as Record<string, unknown>;
+      callbacks.onContextTelemetry?.(normalizeContextTelemetry(telemetryObj));
+      return;
     }
 
     if (kind === 'evidence' || kind === 'retrieval' || kind === 'chunks' || kind === 'sources') {
@@ -416,6 +651,11 @@ export async function streamChat(
           list.map((c, idx) => normalizeChunk((c ?? {}) as Record<string, unknown>, idx + 1)),
         );
       }
+      if (obj.context_telemetry && typeof obj.context_telemetry === 'object') {
+        callbacks.onContextTelemetry?.(
+          normalizeContextTelemetry(obj.context_telemetry as Record<string, unknown>),
+        );
+      }
       if (obj.audit && typeof obj.audit === 'object') {
         callbacks.onAudit?.(normalizeAudit(obj.audit as Record<string, unknown>));
       }
@@ -429,6 +669,11 @@ export async function streamChat(
           list.map((c, idx) => normalizeChunk((c ?? {}) as Record<string, unknown>, idx + 1)),
         );
       }
+      if (obj.context_telemetry && typeof obj.context_telemetry === 'object') {
+        callbacks.onContextTelemetry?.(
+          normalizeContextTelemetry(obj.context_telemetry as Record<string, unknown>),
+        );
+      }
       const auditObj = (obj.audit ?? obj.verification ?? obj.grounding) as
         | Record<string, unknown>
         | undefined;
@@ -439,36 +684,258 @@ export async function streamChat(
     }
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  await consumeSseStream(res.body, processEvent);
+  callbacks.onDone?.();
+}
 
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
+export async function streamDeepResearch(
+  params: {
+    docId?: string | null;
+    docIds?: string[];
+    scope: SearchScope;
+    question: string;
+    history: Array<{ role: 'user' | 'assistant'; content: string }>;
+    settings: LLMSettings;
+    signal?: AbortSignal;
+  },
+  callbacks: StreamDeepResearchCallbacks,
+): Promise<void> {
+  const llmConfig = buildLLMConfigPayload(params.settings);
+  const targetDocIds =
+    params.scope === 'all'
+      ? params.docIds && params.docIds.length > 0
+        ? params.docIds
+        : undefined
+      : params.docId
+        ? [params.docId]
+        : undefined;
 
-    let dataLines: string[] = [];
-    for (const line of lines) {
-      if (line === '') {
-        if (dataLines.length > 0) {
-          processEvent(currentEvent, dataLines.join('\n'));
-          dataLines = [];
-          currentEvent = 'message';
-        }
-        continue;
-      }
-      if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length > 0) {
-      processEvent(currentEvent, dataLines.join('\n'));
-    }
+  const body: Record<string, unknown> = {
+    query: params.question,
+    scope: params.scope,
+    doc_id: params.scope === 'current' ? params.docId ?? undefined : undefined,
+    doc_ids: targetDocIds,
+    history: params.history.slice(-8),
+    top_k: params.settings.topK,
+  };
+  if (llmConfig) {
+    if (llmConfig.base_url) body.base_url = llmConfig.base_url;
+    if (llmConfig.model) body.model = llmConfig.model;
+    if (llmConfig.api_key) body.api_key = llmConfig.api_key;
   }
 
+  const res = await fetch('/api/research/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    },
+    body: JSON.stringify(body),
+    signal: params.signal,
+  });
+
+  if (!res.ok) {
+    let detail = `Deep Research request failed (${res.status})`;
+    try {
+      const errJson = (await res.json()) as Record<string, unknown>;
+      if (errJson.detail) detail = String(errJson.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+
+  // Non-streaming JSON fallback
+  if (contentType.includes('application/json') || !res.body) {
+    const data = (await res.json()) as Record<string, unknown>;
+    if (data.plan && typeof data.plan === 'object') {
+      callbacks.onPlan?.(normalizeResearchPlan(data.plan as Record<string, unknown>));
+    }
+    if (Array.isArray(data.hops)) {
+      data.hops.forEach((h, idx) => {
+        callbacks.onHop?.(normalizeResearchHop((h ?? {}) as Record<string, unknown>, idx + 1));
+      });
+    }
+    const rawEvidence = (data.evidence ?? data.chunks ?? data.sources) as unknown[];
+    if (Array.isArray(rawEvidence)) {
+      callbacks.onEvidence?.(
+        rawEvidence.map((c, idx) => normalizeChunk((c ?? {}) as Record<string, unknown>, idx + 1)),
+      );
+    }
+    if (data.context_telemetry && typeof data.context_telemetry === 'object') {
+      callbacks.onContextTelemetry?.(
+        normalizeContextTelemetry(data.context_telemetry as Record<string, unknown>),
+      );
+    }
+    const answer = String(data.answer ?? data.content ?? data.response ?? '');
+    if (answer) callbacks.onToken?.(answer);
+    const rawAudit = (data.audit ?? data.grounding ?? data.verification) as
+      | Record<string, unknown>
+      | undefined;
+    if (rawAudit && typeof rawAudit === 'object') {
+      callbacks.onAudit?.(normalizeAudit(rawAudit));
+    }
+    callbacks.onDone?.();
+    return;
+  }
+
+  let hopCounter = 0;
+
+  const processEvent = (eventType: string, dataStr: string) => {
+    const trimmed = dataStr.trim();
+    if (!trimmed || trimmed === '[DONE]') return;
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      callbacks.onToken?.(trimmed);
+      return;
+    }
+
+    if (typeof payload === 'string') {
+      callbacks.onToken?.(payload);
+      return;
+    }
+
+    const obj = (payload ?? {}) as Record<string, unknown>;
+    const kind = String(obj.type ?? obj.event ?? eventType).toLowerCase();
+
+    if (kind === 'error') {
+      throw new Error(String(obj.error ?? obj.message ?? 'Deep Research streaming error'));
+    }
+
+    if (kind === 'plan' || kind === 'research_plan') {
+      const planObj = (obj.plan ?? obj) as Record<string, unknown>;
+      callbacks.onPlan?.(normalizeResearchPlan(planObj));
+      return;
+    }
+
+    if (kind === 'hop' || kind === 'research_hop' || kind === 'step') {
+      hopCounter += 1;
+      const hopObj = (obj.hop ?? obj) as Record<string, unknown>;
+      callbacks.onHop?.(normalizeResearchHop(hopObj, hopCounter));
+      return;
+    }
+
+    if (kind === 'context_telemetry' || kind === 'telemetry' || kind === 'context_budget') {
+      const telemetryObj = (obj.context_telemetry ?? obj.telemetry ?? obj) as Record<string, unknown>;
+      callbacks.onContextTelemetry?.(normalizeContextTelemetry(telemetryObj));
+      return;
+    }
+
+    if (kind === 'evidence' || kind === 'retrieval' || kind === 'chunks' || kind === 'sources') {
+      const list = Array.isArray(obj.chunks)
+        ? obj.chunks
+        : Array.isArray(obj.evidence)
+          ? obj.evidence
+          : Array.isArray(obj.sources)
+            ? obj.sources
+            : Array.isArray(payload)
+              ? payload
+              : [];
+      callbacks.onEvidence?.(
+        list.map((c, idx) => normalizeChunk((c ?? {}) as Record<string, unknown>, idx + 1)),
+      );
+      return;
+    }
+
+    if (kind === 'audit' || kind === 'grounding' || kind === 'verification') {
+      const auditObj = (obj.audit ?? obj.grounding ?? obj) as Record<string, unknown>;
+      callbacks.onAudit?.(normalizeAudit(auditObj));
+      return;
+    }
+
+    if (kind === 'token' || kind === 'delta' || kind === 'chunk' || kind === 'content' || kind === 'message') {
+      const delta = obj.delta ?? obj.token ?? obj.content ?? obj.text;
+      if (typeof delta === 'string' && delta.length > 0) {
+        callbacks.onToken?.(delta);
+      }
+      return;
+    }
+
+    if (kind === 'done' || kind === 'complete') {
+      if (Array.isArray(obj.evidence ?? obj.chunks)) {
+        const list = (obj.evidence ?? obj.chunks) as unknown[];
+        callbacks.onEvidence?.(
+          list.map((c, idx) => normalizeChunk((c ?? {}) as Record<string, unknown>, idx + 1)),
+        );
+      }
+      if (obj.context_telemetry && typeof obj.context_telemetry === 'object') {
+        callbacks.onContextTelemetry?.(
+          normalizeContextTelemetry(obj.context_telemetry as Record<string, unknown>),
+        );
+      }
+      const auditObj = (obj.audit ?? obj.verification ?? obj.grounding) as
+        | Record<string, unknown>
+        | undefined;
+      if (auditObj && typeof auditObj === 'object') {
+        callbacks.onAudit?.(normalizeAudit(auditObj));
+      }
+      callbacks.onDone?.();
+    }
+  };
+
+  await consumeSseStream(res.body, processEvent);
   callbacks.onDone?.();
+}
+
+export const FALLBACK_MCP_CONFIG: McpConfigResponse = {
+  server_name: 'citelens',
+  transport: 'stdio',
+  command: 'python',
+  args: ['-m', 'citelens.mcp_server'],
+  config: {
+    mcpServers: {
+      citelens: {
+        command: 'python',
+        args: ['-m', 'citelens.mcp_server'],
+      },
+    },
+  },
+  tools: [
+    { name: 'list_documents', description: 'List all indexed PDFs in your local CiteLens library' },
+    { name: 'search_library', description: 'Hybrid BM25 + BGE semantic search with page & bbox citations' },
+    { name: 'deep_research', description: 'Multi-hop agentic decomposition & cross-document synthesis' },
+    { name: 'get_document_chunks', description: 'Inspect extracted PDF chunks and normalized bounding boxes' },
+  ],
+};
+
+export async function fetchMcpConfig(): Promise<McpConfigResponse> {
+  try {
+    const res = await fetch('/api/mcp/config');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as Record<string, unknown>;
+    const configObj =
+      data.config && typeof data.config === 'object'
+        ? (data.config as Record<string, unknown>)
+        : data.mcpServers && typeof data.mcpServers === 'object'
+          ? { mcpServers: data.mcpServers }
+          : FALLBACK_MCP_CONFIG.config;
+
+    const rawTools = Array.isArray(data.tools) ? data.tools : FALLBACK_MCP_CONFIG.tools ?? [];
+    const tools = rawTools.map((t) => {
+      if (typeof t === 'string') return { name: t };
+      const o = (t ?? {}) as Record<string, unknown>;
+      return {
+        name: String(o.name ?? ''),
+        description: o.description ? String(o.description) : undefined,
+      };
+    }).filter((t) => t.name);
+
+    return {
+      server_name: data.server_name ? String(data.server_name) : 'citelens',
+      transport: data.transport ? String(data.transport) : 'stdio',
+      command: data.command ? String(data.command) : undefined,
+      args: Array.isArray(data.args) ? data.args.map(String) : undefined,
+      config: configObj,
+      tools,
+    };
+  } catch {
+    return FALLBACK_MCP_CONFIG;
+  }
 }
 
 export async function generateStudioArtifact(

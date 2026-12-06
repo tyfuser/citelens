@@ -387,16 +387,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, [numPages]);
 
-  // Smoothly jump to active highlight bbox when citation is clicked (re-triggers on nonce change)
+  // Smoothly jump to active highlight bbox when citation is clicked (re-triggers on nonce or after cross-doc PDF load)
   useEffect(() => {
-    if (!activeHighlight || !activeDoc || activeHighlight.doc_id !== activeDoc.doc_id) return;
+    if (!activeHighlight || !activeDoc || !pdfDoc || activeHighlight.doc_id !== activeDoc.doc_id) return;
     setShowHighlight(true);
     const yMid = (activeHighlight.bbox[1] + activeHighlight.bbox[3]) / 2;
     const timer = window.setTimeout(() => {
       scrollToPage(activeHighlight.page, yMid);
-    }, 40);
+    }, 60);
     return () => window.clearTimeout(timer);
-  }, [activeHighlight, activeHighlight?.nonce, activeDoc, scrollToPage]);
+  }, [activeHighlight, activeHighlight?.nonce, activeDoc, pdfDoc, scrollToPage]);
 
   const handleZoomOut = () => setScale((s) => Math.max(0.5, Number((s - 0.15).toFixed(2))));
   const handleZoomIn = () => setScale((s) => Math.min(2.4, Number((s + 0.15).toFixed(2))));

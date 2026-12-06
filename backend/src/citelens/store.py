@@ -575,16 +575,47 @@ class CiteLensStore:
 
     def search_hybrid(self, doc_id: str, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """Hybrid BM25 (SQLite FTS5) + Dense Cosine Similarity fused via Reciprocal Rank Fusion."""
+        return self.search_hybrid_multi(query=query, doc_ids=[doc_id], top_k=top_k)
+
+    def search_hybrid_multi(
+        self,
+        query: str,
+        doc_ids: list[str] | None = None,
+        top_k: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Hybrid BM25 + Dense RRF search across one, selected, or all indexed PDFs."""
+        filtered_ids: list[str] | None = None
+        if doc_ids is not None:
+            filtered_ids = list(dict.fromkeys(d for d in doc_ids if d))
+            if not filtered_ids:
+                return []
+
+        fts_limit = max(top_k * 5, 30)
+
         with self._connect() as conn:
-            chunk_rows = conn.execute(
-                """
-                SELECT id, doc_id, chunk_index, page, bbox_json, text, embedding_json
-                FROM chunks
-                WHERE doc_id = ?
-                ORDER BY chunk_index ASC
-                """,
-                (doc_id,),
-            ).fetchall()
+            if filtered_ids is not None:
+                placeholders = ", ".join("?" for _ in filtered_ids)
+                chunk_rows = conn.execute(
+                    f"""
+                    SELECT c.id, c.doc_id, d.title AS doc_title, c.chunk_index, c.page,
+                           c.bbox_json, c.text, c.embedding_json
+                    FROM chunks c
+                    JOIN documents d ON c.doc_id = d.id
+                    WHERE c.doc_id IN ({placeholders})
+                    ORDER BY c.doc_id ASC, c.chunk_index ASC
+                    """,
+                    filtered_ids,
+                ).fetchall()
+            else:
+                chunk_rows = conn.execute(
+                    """
+                    SELECT c.id, c.doc_id, d.title AS doc_title, c.chunk_index, c.page,
+                           c.bbox_json, c.text, c.embedding_json
+                    FROM chunks c
+                    JOIN documents d ON c.doc_id = d.id
+                    ORDER BY c.doc_id ASC, c.chunk_index ASC
+                    """
+                ).fetchall()
 
             if not chunk_rows:
                 return []
@@ -594,16 +625,29 @@ class CiteLensStore:
             fts_query = _build_fts_query(query)
             if fts_query:
                 try:
-                    fts_rows = conn.execute(
-                        """
-                        SELECT chunk_id, bm25(chunks_fts) AS bm25_score
-                        FROM chunks_fts
-                        WHERE doc_id = ? AND chunks_fts MATCH ?
-                        ORDER BY bm25_score ASC
-                        LIMIT ?
-                        """,
-                        (doc_id, fts_query, max(top_k * 4, 25)),
-                    ).fetchall()
+                    if filtered_ids is not None:
+                        placeholders = ", ".join("?" for _ in filtered_ids)
+                        fts_rows = conn.execute(
+                            f"""
+                            SELECT chunk_id, bm25(chunks_fts) AS bm25_score
+                            FROM chunks_fts
+                            WHERE doc_id IN ({placeholders}) AND chunks_fts MATCH ?
+                            ORDER BY bm25_score ASC
+                            LIMIT ?
+                            """,
+                            [*filtered_ids, fts_query, fts_limit],
+                        ).fetchall()
+                    else:
+                        fts_rows = conn.execute(
+                            """
+                            SELECT chunk_id, bm25(chunks_fts) AS bm25_score
+                            FROM chunks_fts
+                            WHERE chunks_fts MATCH ?
+                            ORDER BY bm25_score ASC
+                            LIMIT ?
+                            """,
+                            (fts_query, fts_limit),
+                        ).fetchall()
                     for rank_idx, r in enumerate(fts_rows, start=1):
                         bm25_ranks[r["chunk_id"]] = rank_idx
                 except sqlite3.OperationalError:
@@ -624,6 +668,7 @@ class CiteLensStore:
             chunk_map[cid] = {
                 "id": cid,
                 "doc_id": r["doc_id"],
+                "doc_title": r["doc_title"],
                 "chunk_index": int(r["chunk_index"]),
                 "page": int(r["page"]),
                 "bbox": json.loads(r["bbox_json"]),
@@ -653,7 +698,7 @@ class CiteLensStore:
                 }
             )
 
-        fused.sort(key=lambda item: (-item["score"], item["chunk_index"]))
+        fused.sort(key=lambda item: (-item["score"], item["doc_id"], item["chunk_index"]))
         return fused[: max(1, top_k)]
 
     @staticmethod

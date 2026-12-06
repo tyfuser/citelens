@@ -13,15 +13,19 @@ import {
   loadLLMSettings,
   saveLLMSettings,
   streamChat,
+  streamDeepResearch,
   uploadDocument,
 } from './components/api';
 import type {
   ChatMessage,
+  ChatMode,
   DocumentInfo,
   EvidenceChunk,
   HighlightTarget,
   LLMSettings,
   NormalizedBBox,
+  ResearchHopEvent,
+  SearchScope,
   SystemStatus,
 } from './components/types';
 
@@ -29,6 +33,7 @@ type RightTab = 'chat' | 'studio';
 type ThemeMode = 'dark' | 'light';
 
 const THEME_KEY = 'citelens.theme.v1';
+const LIBRARY_THREAD_KEY = '__library__';
 
 function getInitialTheme(): ThemeMode {
   try {
@@ -55,6 +60,8 @@ export const App: React.FC = () => {
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   const [messagesByDoc, setMessagesByDoc] = useState<Record<string, ChatMessage[]>>({});
+  const [chatMode, setChatMode] = useState<ChatMode>('qa');
+  const [searchScope, setSearchScope] = useState<SearchScope>('current');
   const [isStreaming, setIsStreaming] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -138,7 +145,9 @@ export const App: React.FC = () => {
     [documents, activeDocId],
   );
 
-  const activeMessages = activeDocId ? messagesByDoc[activeDocId] ?? [] : [];
+  const activeThreadKey =
+    chatMode === 'deep_research' && searchScope === 'all' ? LIBRARY_THREAD_KEY : activeDocId;
+  const activeMessages = activeThreadKey ? messagesByDoc[activeThreadKey] ?? [] : [];
 
   const handleUploadFile = async (file: File) => {
     setUploadError(null);
@@ -186,16 +195,19 @@ export const App: React.FC = () => {
       chunkId?: number,
       explicitBBox?: NormalizedBBox,
       messageEvidence?: EvidenceChunk[],
+      explicitDocId?: string,
     ) => {
-      if (!activeDocId) return;
-
       let resolvedBBox: NormalizedBBox | undefined = explicitBBox;
       let resolvedPage = page;
       let resolvedChunkId = chunkId;
+      let resolvedDocId: string | null = explicitDocId ?? activeDocId;
       let snippet: string | undefined;
 
-      if (!resolvedBBox) {
-        const pools = [messageEvidence ?? [], chunksByDoc[activeDocId] ?? []];
+      if (!resolvedBBox || !explicitDocId) {
+        const pools = [
+          messageEvidence ?? [],
+          resolvedDocId ? chunksByDoc[resolvedDocId] ?? [] : [],
+        ];
         for (const pool of pools) {
           if (!pool.length) continue;
           const exact =
@@ -204,19 +216,28 @@ export const App: React.FC = () => {
                 pool.find((c) => c.chunk_id === chunkId)
               : pool.find((c) => c.page === page);
           if (exact) {
-            resolvedBBox = exact.bbox;
+            if (!resolvedBBox) resolvedBBox = exact.bbox;
             resolvedPage = exact.page;
             resolvedChunkId = exact.chunk_id;
+            if (!explicitDocId && exact.doc_id) {
+              resolvedDocId = exact.doc_id;
+            }
             snippet = exact.text;
             break;
           }
         }
       }
 
+      if (!resolvedDocId) return;
+
+      if (resolvedDocId !== activeDocId) {
+        setActiveDocId(resolvedDocId);
+      }
+
       const finalBBox: NormalizedBBox = resolvedBBox ?? [0.07, 0.14, 0.93, 0.28];
       highlightNonceRef.current += 1;
       setActiveHighlight({
-        doc_id: activeDocId,
+        doc_id: resolvedDocId,
         page: Math.max(1, resolvedPage),
         chunk_id: resolvedChunkId,
         bbox: finalBBox,
@@ -230,10 +251,14 @@ export const App: React.FC = () => {
 
   const handleSelectEvidenceChunk = useCallback(
     (chunk: EvidenceChunk) => {
-      if (!activeDocId) return;
+      const targetDocId = chunk.doc_id ?? activeDocId;
+      if (!targetDocId) return;
+      if (targetDocId !== activeDocId) {
+        setActiveDocId(targetDocId);
+      }
       highlightNonceRef.current += 1;
       setActiveHighlight({
-        doc_id: activeDocId,
+        doc_id: targetDocId,
         page: chunk.page,
         chunk_id: chunk.chunk_id,
         bbox: chunk.bbox,
@@ -246,14 +271,21 @@ export const App: React.FC = () => {
   );
 
   const handleSendMessage = async (question: string) => {
-    if (!activeDocId || isStreaming) return;
+    const isDeepAll = chatMode === 'deep_research' && searchScope === 'all';
+    if (isStreaming) return;
+    if (isDeepAll ? documents.length === 0 : !activeDocId) return;
 
-    const docId = activeDocId;
+    const threadKey = isDeepAll ? LIBRARY_THREAD_KEY : (activeDocId as string);
+    const mode = chatMode;
+    const scope = searchScope;
+
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       content: question,
       timestamp: Date.now(),
+      mode,
+      scope,
     };
     const assistantId = `a-${Date.now() + 1}`;
     const assistantMsg: ChatMessage = {
@@ -262,16 +294,19 @@ export const App: React.FC = () => {
       content: '',
       timestamp: Date.now() + 1,
       isStreaming: true,
+      mode,
+      scope,
+      researchHops: mode === 'deep_research' ? [] : undefined,
     };
 
-    const priorHistory = (messagesByDoc[docId] ?? []).map((m) => ({
+    const priorHistory = (messagesByDoc[threadKey] ?? []).map((m) => ({
       role: m.role,
       content: m.content,
     }));
 
     setMessagesByDoc((prev) => ({
       ...prev,
-      [docId]: [...(prev[docId] ?? []), userMsg, assistantMsg],
+      [threadKey]: [...(prev[threadKey] ?? []), userMsg, assistantMsg],
     }));
 
     const controller = new AbortController();
@@ -280,38 +315,97 @@ export const App: React.FC = () => {
 
     const updateAssistant = (updater: (m: ChatMessage) => ChatMessage) => {
       setMessagesByDoc((prev) => {
-        const list = prev[docId] ?? [];
+        const list = prev[threadKey] ?? [];
         return {
           ...prev,
-          [docId]: list.map((m) => (m.id === assistantId ? updater(m) : m)),
+          [threadKey]: list.map((m) => (m.id === assistantId ? updater(m) : m)),
         };
       });
     };
 
     try {
-      await streamChat(
-        {
-          docId,
-          question,
-          history: priorHistory,
-          settings: llmSettings,
-          signal: controller.signal,
-        },
-        {
-          onEvidence: (chunks) => {
-            updateAssistant((m) => ({ ...m, evidence: chunks }));
+      if (mode === 'deep_research') {
+        await streamDeepResearch(
+          {
+            docId: activeDocId,
+            docIds: documents.map((d) => d.doc_id),
+            scope,
+            question,
+            history: priorHistory,
+            settings: llmSettings,
+            signal: controller.signal,
           },
-          onToken: (delta) => {
-            updateAssistant((m) => ({ ...m, content: m.content + delta }));
+          {
+            onPlan: (plan) => {
+              updateAssistant((m) => {
+                const seededHops: ResearchHopEvent[] =
+                  m.researchHops && m.researchHops.length > 0
+                    ? m.researchHops
+                    : plan.sub_queries.map((sq, idx) => ({
+                        hop_index: idx + 1,
+                        sub_query: sq,
+                        status: 'running',
+                        hits: 0,
+                      }));
+                return { ...m, researchPlan: plan, researchHops: seededHops };
+              });
+            },
+            onHop: (hop) => {
+              updateAssistant((m) => {
+                const existing = m.researchHops ?? [];
+                const idx = existing.findIndex((h) => h.hop_index === hop.hop_index);
+                const nextHops =
+                  idx >= 0
+                    ? existing.map((h, i) => (i === idx ? { ...h, ...hop } : h))
+                    : [...existing, hop].sort((a, b) => a.hop_index - b.hop_index);
+                return { ...m, researchHops: nextHops };
+              });
+            },
+            onEvidence: (chunks) => {
+              updateAssistant((m) => ({ ...m, evidence: chunks }));
+            },
+            onContextTelemetry: (telemetry) => {
+              updateAssistant((m) => ({ ...m, contextTelemetry: telemetry }));
+            },
+            onToken: (delta) => {
+              updateAssistant((m) => ({ ...m, content: m.content + delta }));
+            },
+            onAudit: (audit) => {
+              updateAssistant((m) => ({ ...m, audit }));
+            },
+            onDone: () => {
+              updateAssistant((m) => ({ ...m, isStreaming: false }));
+            },
           },
-          onAudit: (audit) => {
-            updateAssistant((m) => ({ ...m, audit }));
+        );
+      } else {
+        await streamChat(
+          {
+            docId: activeDocId as string,
+            question,
+            history: priorHistory,
+            settings: llmSettings,
+            signal: controller.signal,
           },
-          onDone: () => {
-            updateAssistant((m) => ({ ...m, isStreaming: false }));
+          {
+            onEvidence: (chunks) => {
+              updateAssistant((m) => ({ ...m, evidence: chunks }));
+            },
+            onContextTelemetry: (telemetry) => {
+              updateAssistant((m) => ({ ...m, contextTelemetry: telemetry }));
+            },
+            onToken: (delta) => {
+              updateAssistant((m) => ({ ...m, content: m.content + delta }));
+            },
+            onAudit: (audit) => {
+              updateAssistant((m) => ({ ...m, audit }));
+            },
+            onDone: () => {
+              updateAssistant((m) => ({ ...m, isStreaming: false }));
+            },
           },
-        },
-      );
+        );
+      }
       updateAssistant((m) => ({ ...m, isStreaming: false }));
     } catch (err) {
       const isAbort = (err as Error)?.name === 'AbortError';
@@ -339,8 +433,8 @@ export const App: React.FC = () => {
   };
 
   const handleClearChat = () => {
-    if (!activeDocId) return;
-    setMessagesByDoc((prev) => ({ ...prev, [activeDocId]: [] }));
+    if (!activeThreadKey) return;
+    setMessagesByDoc((prev) => ({ ...prev, [activeThreadKey]: [] }));
   };
 
   const handleSaveSettings = (next: LLMSettings) => {
@@ -424,8 +518,13 @@ export const App: React.FC = () => {
           <div className={rightTab === 'chat' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
             <ChatPane
               document={activeDoc}
+              documents={documents}
               messages={activeMessages}
               isStreaming={isStreaming}
+              chatMode={chatMode}
+              searchScope={searchScope}
+              onChangeChatMode={setChatMode}
+              onChangeSearchScope={setSearchScope}
               onSendMessage={(q) => void handleSendMessage(q)}
               onStopStreaming={handleStopStreaming}
               onClearChat={handleClearChat}

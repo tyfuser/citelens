@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from citelens.context_meter import compute_context_telemetry
 from citelens.llm import stream_chat_answer, validate_base_url
 from citelens.main import create_app
+from citelens.mcp_server import CiteLensMCPServer
 from citelens.pdf_parser import parse_pdf_bytes
 from citelens.sample_pdf import SAMPLE_FILENAME
-from citelens.store import HashedNgramEmbedder
+from citelens.store import CiteLensStore, HashedNgramEmbedder
 from citelens.verifier import verify_answer
 
 
@@ -519,3 +522,360 @@ def test_custom_base_url_does_not_leak_server_openai_api_key(monkeypatch: pytest
     captured_requests.clear()
     asyncio.run(_run_case(None))
     assert captured_requests[1]["headers"].get("Authorization") == "Bearer sk-server-secret-do-not-leak"
+
+
+def test_context_telemetry_math_and_chat_emission(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    system_prompt = "You are CiteLens, a rigorous research assistant."
+    chunk_a = {
+        "id": "d1_c0",
+        "doc_id": "d1",
+        "chunk_index": 0,
+        "page": 1,
+        "text": "Paged KV management reduces peak GPU memory fragmentation by 64.2%.",
+    }
+    chunk_b = {
+        "id": "d1_c1",
+        "doc_id": "d1",
+        "chunk_index": 1,
+        "page": 2,
+        "text": "CiteLens improves Recall@5 to 94.8% on the SciPDF-1200 benchmark.",
+    }
+    history = [
+        {"role": "user", "content": "What is Recall@5?"},
+        {"role": "assistant", "content": "Recall@5 reaches 94.8% [p.2 · #1]."},
+    ]
+    query = "How does paged KV management reduce fragmentation?"
+
+    # Pass a duplicate chunk to verify deduplication
+    tel = compute_context_telemetry(
+        system_prompt,
+        [chunk_a, chunk_b, dict(chunk_a)],
+        history,
+        query,
+        max_context_tokens=1000,
+    )
+    assert tel["system_tokens"] > 0
+    assert tel["evidence_tokens"] > 0
+    assert tel["history_tokens"] > 0
+    assert tel["query_tokens"] > 0
+    assert tel["total_tokens"] == (
+        tel["system_tokens"]
+        + tel["evidence_tokens"]
+        + tel["history_tokens"]
+        + tel["query_tokens"]
+    )
+    assert tel["max_context_tokens"] == 1000
+    assert tel["utilization_pct"] == round((tel["total_tokens"] / 1000) * 100.0, 2)
+    assert tel["deduped_chunks_count"] == 2
+    assert tel["prefix_cache_stable"] is True
+    assert tel["context_rot_risk"] == "low"
+
+    # Medium and high context rot risk thresholds
+    tel_med = compute_context_telemetry(
+        system_prompt, [chunk_a, chunk_b], history, query, max_context_tokens=int(tel["total_tokens"] / 0.55)
+    )
+    assert tel_med["context_rot_risk"] == "medium"
+
+    tel_high = compute_context_telemetry(
+        system_prompt, [chunk_a, chunk_b], history, query, max_context_tokens=int(tel["total_tokens"] / 0.85)
+    )
+    assert tel_high["context_rot_risk"] == "high"
+
+    # Volatile prefix (timestamp or embedded query) breaks KV-cache stability
+    tel_unstable = compute_context_telemetry(
+        f"Timestamp 2026-12-06T14:37:30Z {system_prompt}",
+        [chunk_a],
+        [],
+        query,
+    )
+    assert tel_unstable["prefix_cache_stable"] is False
+
+    # Verify /api/chat/stream emits context_telemetry
+    sample_id = client.get("/api/documents").json()["documents"][0]["id"]
+    resp = client.post(
+        "/api/chat/stream",
+        json={"doc_id": sample_id, "query": "What is Recall@5?", "top_k": 3},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    tel_events = [payload for name, payload in events if name == "context_telemetry"]
+    assert len(tel_events) == 1
+    chat_tel = tel_events[0]
+    assert chat_tel["total_tokens"] == (
+        chat_tel["system_tokens"]
+        + chat_tel["evidence_tokens"]
+        + chat_tel["history_tokens"]
+        + chat_tel["query_tokens"]
+    )
+    assert chat_tel["deduped_chunks_count"] == 3
+    assert chat_tel["prefix_cache_stable"] is True
+
+
+def test_research_stream_single_doc_and_clamping(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    sample_id = client.get("/api/documents").json()["documents"][0]["id"]
+
+    # SSRF guard on llm_base_url
+    bad_ssrf = client.post(
+        "/api/research/stream",
+        json={
+            "doc_id": sample_id,
+            "query": "Explain paged attention",
+            "llm_base_url": "http://169.254.169.254/latest/meta-data/",
+        },
+    )
+    assert bad_ssrf.status_code == 400
+
+    # Missing doc_id when scope='current'
+    missing_doc = client.post(
+        "/api/research/stream",
+        json={"query": "Explain paged attention", "scope": "current"},
+    )
+    assert missing_doc.status_code == 400
+
+    # Valid multi-hop research stream (max_subqueries=9 clamped to 4)
+    resp = client.post(
+        "/api/research/stream",
+        json={
+            "doc_id": sample_id,
+            "query": "How does paged attention reduce memory fragmentation and improve Recall@5?",
+            "scope": "current",
+            "max_subqueries": 9,
+            "top_k_per_hop": 3,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+
+    events = _parse_sse(resp.text)
+    event_names = [name for name, _ in events]
+    assert event_names[0] == "plan"
+    assert event_names.count("hop") == 4
+    assert "retrieval" in event_names
+    assert "context_telemetry" in event_names
+    assert "token" in event_names
+    assert "verification" in event_names
+    assert event_names[-1] == "done"
+
+    plan_payload = events[0][1]
+    assert len(plan_payload["sub_queries"]) == 4
+    assert plan_payload["planner_mode"] == "deterministic"
+
+    hop_payloads = [payload for name, payload in events if name == "hop"]
+    assert [h["hop_index"] for h in hop_payloads] == [1, 2, 3, 4]
+    for h in hop_payloads:
+        assert h["hits_count"] >= 1
+        assert h["new_unique_chunks"] >= 0
+        assert h["latency_ms"] >= 0.0
+
+    retrieval_payload = next(payload for name, payload in events if name == "retrieval")
+    chunks = retrieval_payload["chunks"]
+    assert len(chunks) >= 3
+    for ch in chunks:
+        assert ch["doc_id"] == sample_id
+        assert ch["doc_title"]
+        assert 1 <= ch["page"] <= 4
+        assert len(ch["bbox"]) == 4
+
+    tel_payload = next(payload for name, payload in events if name == "context_telemetry")
+    assert tel_payload["deduped_chunks_count"] == len(chunks)
+    assert tel_payload["context_rot_risk"] in {"low", "medium", "high"}
+
+    token_text = "".join(payload["token"] for name, payload in events if name == "token")
+    assert "### " in token_text
+    assert "[p." in token_text and "#" in token_text
+
+    verification_payload = next(payload for name, payload in events if name == "verification")
+    assert verification_payload["verified"] is True
+    assert verification_payload["grounded_ratio"] == 1.0
+
+    done_payload = events[-1][1]
+    assert done_payload["answer"] == token_text
+    assert done_payload["hops_completed"] == 4
+    assert done_payload["unique_sources"] == len(chunks)
+    assert done_payload["llm_mode"] == "extractive"
+    assert done_payload["latency_ms"] >= 0.0
+
+
+def test_multi_doc_hybrid_search_and_research_scope_all(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    sample_id = client.get("/api/documents").json()["documents"][0]["id"]
+    upload_resp = client.post(
+        "/api/documents/upload",
+        files={"file": ("edge_caching.pdf", _make_test_pdf_bytes(), "application/pdf")},
+    )
+    assert upload_resp.status_code == 201
+    second_doc = upload_resp.json()["document"]
+    second_id = second_doc["id"]
+
+    store = client.app.state.store
+
+    # Search across ALL documents
+    all_hits = store.search_hybrid_multi(
+        "adaptive SRAM caching tail latency and Recall@5 paged KV management",
+        doc_ids=None,
+        top_k=8,
+    )
+    assert len(all_hits) >= 4
+    hit_doc_ids = {h["doc_id"] for h in all_hits}
+    assert sample_id in hit_doc_ids
+    assert second_id in hit_doc_ids
+    for h in all_hits:
+        assert h["doc_title"]
+        assert "id" in h and "page" in h and "bbox" in h and "score" in h
+        assert "bm25_rank" in h and "dense_rank" in h
+
+    # Search restricted to second_id only
+    only_second = store.search_hybrid_multi("SRAM caching tail latency", doc_ids=[second_id], top_k=4)
+    assert len(only_second) >= 2
+    assert all(h["doc_id"] == second_id for h in only_second)
+    assert all(h["doc_title"] == "Quantum Caching in Edge Inference" for h in only_second)
+
+    # Research stream with scope="all"
+    resp = client.post(
+        "/api/research/stream",
+        json={
+            "query": "Compare adaptive SRAM caching tail latency with paged KV memory fragmentation",
+            "scope": "all",
+            "max_subqueries": 2,
+            "top_k_per_hop": 4,
+        },
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    retrieval_chunks = next(payload["chunks"] for name, payload in events if name == "retrieval")
+    retrieved_docs = {c["doc_id"] for c in retrieval_chunks}
+    assert sample_id in retrieved_docs
+    assert second_id in retrieved_docs
+
+    verification = next(payload for name, payload in events if name == "verification")
+    assert verification["verified"] is True
+    assert verification["grounded_ratio"] == 1.0
+
+
+def test_mcp_config_and_stdio_server_tools(client: TestClient, tmp_path: Path) -> None:
+    # 1. GET /api/mcp/config
+    cfg_resp = client.get("/api/mcp/config")
+    assert cfg_resp.status_code == 200
+    cfg = cfg_resp.json()
+    assert "mcpServers" in cfg
+    assert "citelens" in cfg["mcpServers"]
+    entry = cfg["mcpServers"]["citelens"]
+    assert entry["args"] == ["-m", "citelens.mcp_server"]
+    assert "PYTHONPATH" in entry["env"]
+    assert "CITELENS_DATA_DIR" in entry["env"]
+
+    # 2. Native MCP stdio JSON-RPC 2.0 server
+    store = CiteLensStore(data_dir=tmp_path / "mcp_data", embedder=HashedNgramEmbedder())
+    server = CiteLensMCPServer(store=store)
+    sample_id = store.list_documents()[0]["id"]
+
+    rpc_requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "pytest", "version": "1.0"}},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_papers", "arguments": {}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "search_papers",
+                "arguments": {"query": "Recall@5 94.8% SciPDF-1200", "doc_id": sample_id, "top_k": 3},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_claim",
+                "arguments": {
+                    "doc_id": sample_id,
+                    "claim": "CiteLens increases Recall@5 from 71.4% to 94.8% and sustains a P95 retrieval latency of 18.4 ms.",
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_claim",
+                "arguments": {
+                    "doc_id": sample_id,
+                    "claim": "CiteLens decreases Recall@5 to 12.3%.",
+                },
+            },
+        },
+    ]
+
+    stdin_buf = io.StringIO("\n".join(json.dumps(r) for r in rpc_requests) + "\n")
+    stdout_buf = io.StringIO()
+    server.run_stdio(stdin=stdin_buf, stdout=stdout_buf)
+
+    responses = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+    # notifications/initialized produces no response -> 6 responses total
+    assert len(responses) == 6
+    by_id = {r["id"]: r["result"] for r in responses}
+
+    # initialize
+    assert by_id[1]["serverInfo"]["name"] == "citelens"
+    assert "tools" in by_id[1]["capabilities"]
+
+    # tools/list
+    tool_names = [t["name"] for t in by_id[2]["tools"]]
+    assert tool_names == ["list_papers", "search_papers", "verify_claim"]
+
+    # list_papers
+    papers_res = by_id[3]["structuredContent"]
+    assert by_id[3]["isError"] is False
+    assert papers_res["count"] == 1
+    assert papers_res["papers"][0]["id"] == sample_id
+
+    # search_papers
+    search_res = by_id[4]["structuredContent"]
+    assert by_id[4]["isError"] is False
+    assert search_res["count"] == 3
+    for hit in search_res["results"]:
+        assert hit["doc_id"] == sample_id
+        assert 1 <= hit["page"] <= 4
+        x0, y0, x1, y1 = hit["bbox"]
+        assert 0.0 <= x0 < x1 <= 1.0
+        assert 0.0 <= y0 < y1 <= 1.0
+
+    # verify_claim (grounded)
+    verify_ok = by_id[5]["structuredContent"]
+    assert by_id[5]["isError"] is False
+    assert verify_ok["verified"] is True
+    assert verify_ok["grounded_ratio"] == 1.0
+    assert verify_ok["matched_chunk"] is not None
+
+    # verify_claim (fabricated number + polarity flip)
+    verify_bad = by_id[6]["structuredContent"]
+    assert by_id[6]["isError"] is False
+    assert verify_bad["verified"] is False
+    assert verify_bad["grounded_ratio"] == 0.0
