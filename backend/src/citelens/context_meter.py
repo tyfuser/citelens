@@ -65,6 +65,7 @@ def compute_context_telemetry(
     history: list[dict[str, Any]] | None,
     query: str,
     max_context_tokens: int = 8192,
+    extra_text: str | None = None,
 ) -> dict[str, Any]:
     """Compute exact token budget breakdown, KV-cache prefix stability, and context-rot risk."""
     max_ctx = max(1, int(max_context_tokens))
@@ -90,15 +91,15 @@ def compute_context_telemetry(
         if content.strip():
             history_tokens += estimate_tokens(role) + estimate_tokens(content)
 
-    query_tokens = estimate_tokens(query)
+    query_tokens = estimate_tokens(query) + estimate_tokens(extra_text)
     total_tokens = system_tokens + evidence_tokens + history_tokens + query_tokens
     utilization_pct = round((total_tokens / max_ctx) * 100.0, 2)
     deduped_chunks_count = len(unique_chunks)
     prefix_cache_stable = _is_prefix_cache_stable(system_prompt, query)
 
-    if utilization_pct >= 75.0 or deduped_chunks_count > 16:
+    if utilization_pct > 70.0 or deduped_chunks_count > 10:
         context_rot_risk = "high"
-    elif utilization_pct >= 45.0 or deduped_chunks_count > 10:
+    elif utilization_pct > 45.0 or deduped_chunks_count > 6:
         context_rot_risk = "medium"
     else:
         context_rot_risk = "low"

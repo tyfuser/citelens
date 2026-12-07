@@ -41,6 +41,8 @@ _PRIVATE_NETWORKS = (
 
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         return True
     if ip.is_loopback:
@@ -87,11 +89,11 @@ def validate_base_url(base_url: str) -> str:
             raise ValueError("Invalid base_url: private, loopback, or reserved IP addresses are not allowed.")
         return cleaned
 
-    # Resolve hostname if DNS is available and block private/metadata IPs
+    # Resolve hostname via DNS (fail-closed) and block private/metadata IPs
     try:
         addrinfo = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return cleaned
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve host") from exc
 
     for _, _, _, _, sockaddr in addrinfo:
         ip_str = sockaddr[0]
@@ -226,7 +228,8 @@ async def stream_chat_answer(
     model: str | None = None,
 ) -> tuple[str, AsyncIterator[str]]:
     """Return (mode, async_token_iterator) using OpenAI-compatible streaming or extractive fallback."""
-    use_remote, endpoint_base, resolved_key, resolved_model = resolve_llm_config(
+    use_remote, endpoint_base, resolved_key, resolved_model = await asyncio.to_thread(
+        resolve_llm_config,
         api_key=api_key,
         base_url=base_url,
         model=model,

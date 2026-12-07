@@ -196,6 +196,7 @@ export const App: React.FC = () => {
       explicitBBox?: NormalizedBBox,
       messageEvidence?: EvidenceChunk[],
       explicitDocId?: string,
+      rawChunkId?: string,
     ) => {
       let resolvedBBox: NormalizedBBox | undefined = explicitBBox;
       let resolvedPage = page;
@@ -204,27 +205,74 @@ export const App: React.FC = () => {
       let snippet: string | undefined;
 
       if (!resolvedBBox || !explicitDocId) {
-        const pools = [
+        const allPools = [
           messageEvidence ?? [],
           resolvedDocId ? chunksByDoc[resolvedDocId] ?? [] : [],
+          ...Object.values(chunksByDoc),
         ];
-        for (const pool of pools) {
-          if (!pool.length) continue;
-          const exact =
-            chunkId !== undefined
-              ? pool.find((c) => c.chunk_id === chunkId && c.page === page) ??
-                pool.find((c) => c.chunk_id === chunkId)
-              : pool.find((c) => c.page === page);
-          if (exact) {
-            if (!resolvedBBox) resolvedBBox = exact.bbox;
-            resolvedPage = exact.page;
-            resolvedChunkId = exact.chunk_id;
-            if (!explicitDocId && exact.doc_id) {
-              resolvedDocId = exact.doc_id;
-            }
-            snippet = exact.text;
-            break;
+
+        // 1. Match full chunk ID (e.g. "abc123_c5") FIRST so cross-doc citations never collide on chunk_index
+        let exact: EvidenceChunk | undefined;
+        if (rawChunkId) {
+          for (const pool of allPools) {
+            if (!pool.length) continue;
+            exact = pool.find((c) => c.id === rawChunkId);
+            if (exact) break;
           }
+        }
+
+        // 2. Fallback to (doc_id + chunk_index) or (chunk_id + page)
+        if (!exact) {
+          let inferredDocId: string | undefined;
+          let inferredChunkNum: number | undefined = chunkId;
+          if (rawChunkId) {
+            const m = rawChunkId.match(/^(.+)_c(\d+)$/i);
+            if (m) {
+              inferredDocId = m[1];
+              inferredChunkNum = Number(m[2]);
+            }
+          }
+
+          const fallbackPools = [
+            messageEvidence ?? [],
+            inferredDocId ? chunksByDoc[inferredDocId] ?? [] : [],
+            resolvedDocId ? chunksByDoc[resolvedDocId] ?? [] : [],
+          ];
+          for (const pool of fallbackPools) {
+            if (!pool.length) continue;
+            exact =
+              inferredChunkNum !== undefined
+                ? pool.find(
+                    (c) =>
+                      (!inferredDocId || c.doc_id === inferredDocId) &&
+                      c.chunk_id === inferredChunkNum &&
+                      c.page === page,
+                  ) ??
+                  pool.find(
+                    (c) =>
+                      (!inferredDocId || c.doc_id === inferredDocId) &&
+                      c.chunk_id === inferredChunkNum,
+                  )
+                : pool.find(
+                    (c) => (!inferredDocId || c.doc_id === inferredDocId) && c.page === page,
+                  );
+            if (exact) break;
+          }
+
+          if (!exact && inferredDocId && !explicitDocId) {
+            resolvedDocId = inferredDocId;
+            if (inferredChunkNum !== undefined) resolvedChunkId = inferredChunkNum;
+          }
+        }
+
+        if (exact) {
+          if (!resolvedBBox) resolvedBBox = exact.bbox;
+          resolvedPage = exact.page;
+          resolvedChunkId = exact.chunk_id;
+          if (!explicitDocId && exact.doc_id) {
+            resolvedDocId = exact.doc_id;
+          }
+          snippet = exact.text;
         }
       }
 
@@ -323,6 +371,18 @@ export const App: React.FC = () => {
       });
     };
 
+    const finalizePendingHops = (
+      hops: ResearchHopEvent[] | undefined,
+      targetStatus: 'completed' | 'failed',
+    ): ResearchHopEvent[] | undefined => {
+      if (!hops || hops.length === 0) return hops;
+      return hops.map((h) =>
+        h.status === 'running' || (h.status as string) === 'pending'
+          ? { ...h, status: targetStatus }
+          : h,
+      );
+    };
+
     try {
       if (mode === 'deep_research') {
         await streamDeepResearch(
@@ -373,8 +433,20 @@ export const App: React.FC = () => {
             onAudit: (audit) => {
               updateAssistant((m) => ({ ...m, audit }));
             },
+            onError: (errMsg) => {
+              updateAssistant((m) => ({
+                ...m,
+                isStreaming: false,
+                error: errMsg,
+                researchHops: finalizePendingHops(m.researchHops, 'failed'),
+              }));
+            },
             onDone: () => {
-              updateAssistant((m) => ({ ...m, isStreaming: false }));
+              updateAssistant((m) => ({
+                ...m,
+                isStreaming: false,
+                researchHops: finalizePendingHops(m.researchHops, 'completed'),
+              }));
             },
           },
         );
@@ -400,13 +472,24 @@ export const App: React.FC = () => {
             onAudit: (audit) => {
               updateAssistant((m) => ({ ...m, audit }));
             },
+            onError: (errMsg) => {
+              updateAssistant((m) => ({
+                ...m,
+                isStreaming: false,
+                error: errMsg,
+              }));
+            },
             onDone: () => {
               updateAssistant((m) => ({ ...m, isStreaming: false }));
             },
           },
         );
       }
-      updateAssistant((m) => ({ ...m, isStreaming: false }));
+      updateAssistant((m) => ({
+        ...m,
+        isStreaming: false,
+        researchHops: finalizePendingHops(m.researchHops, m.error ? 'failed' : 'completed'),
+      }));
     } catch (err) {
       const isAbort = (err as Error)?.name === 'AbortError';
       if (isAbort) {
@@ -414,12 +497,14 @@ export const App: React.FC = () => {
           ...m,
           isStreaming: false,
           content: m.content || '_Generation stopped._',
+          researchHops: finalizePendingHops(m.researchHops, 'failed'),
         }));
       } else {
         updateAssistant((m) => ({
           ...m,
           isStreaming: false,
           error: (err as Error)?.message || 'Failed to get response from backend',
+          researchHops: finalizePendingHops(m.researchHops, 'failed'),
         }));
       }
     } finally {
@@ -528,8 +613,8 @@ export const App: React.FC = () => {
               onSendMessage={(q) => void handleSendMessage(q)}
               onStopStreaming={handleStopStreaming}
               onClearChat={handleClearChat}
-              onSelectCitation={(page, chunkId, evidence) =>
-                triggerHighlight(page, chunkId, undefined, evidence)
+              onSelectCitation={(page, chunkId, evidence, rawChunkId) =>
+                triggerHighlight(page, chunkId, undefined, evidence, undefined, rawChunkId)
               }
               onSelectEvidenceChunk={handleSelectEvidenceChunk}
             />

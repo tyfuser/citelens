@@ -48,23 +48,28 @@ interface ChatPaneProps {
   onSendMessage: (question: string) => void;
   onStopStreaming: () => void;
   onClearChat: () => void;
-  onSelectCitation: (page: number, chunkId?: number, messageEvidence?: EvidenceChunk[]) => void;
+  onSelectCitation: (
+    page: number,
+    chunkId?: number,
+    messageEvidence?: EvidenceChunk[],
+    rawChunkId?: string,
+  ) => void;
   onSelectEvidenceChunk: (chunk: EvidenceChunk) => void;
 }
 
 /**
- * Converts inline citations like [p.2 · #4], [p. 2, #4], [p.2 #4], or [p.2]
+ * Converts inline citations like [p.2 · #4], [p.2 · #abc123_c5], [p. 2, #4], [p.2 #4], or [p.2]
  * into synthetic markdown links so react-markdown renders them cleanly inside any block.
  */
 function preprocessCitations(markdown: string): string {
-  // Match [p.2 · #4] or [p.2, #4] or [p. 2 - #4] or [p.2]
+  // Match [p.2 · #4], [p.2 · #abc123_c5], [p.2, #4], [p. 2 - #4], or [p.2]
   return markdown.replace(
-    /\[\s*p\.?\s*(\d+)\s*(?:[·•,;\-/|]\s*#?\s*(\d+)|\s+#(\d+))?\s*\]/gi,
+    /\[\s*p\.?\s*(\d+)\s*(?:[·•,;\-/|]\s*#?\s*([A-Za-z0-9_-]+)|\s+#([A-Za-z0-9_-]+))?\s*\]/gi,
     (_match, pageStr: string, chunkA?: string, chunkB?: string) => {
       const page = Number(pageStr);
-      const chunk = chunkA ?? chunkB;
-      if (chunk) {
-        return `[p.${page} · #${chunk}](#citelens-cite-${page}-${chunk})`;
+      const rawChunk = chunkA ?? chunkB;
+      if (rawChunk) {
+        return `[p.${page} · #${rawChunk}](#citelens-cite-${page}-${encodeURIComponent(rawChunk)})`;
       }
       return `[p.${page}](#citelens-cite-${page}-0)`;
     },
@@ -201,10 +206,16 @@ const ResearchTracePanel: React.FC<{
       {expanded && (
         <div className="space-y-1.5 border-t border-amber-500/15 px-2.5 py-2">
           {hops.length === 0 ? (
-            <div className="flex items-center gap-2 py-0.5 text-[11px] text-stone-500 dark:text-zinc-400">
-              <Loader2 className="h-3 w-3 animate-spin text-amber-500" />
-              <span>Decomposing research query into multi-hop sub-queries…</span>
-            </div>
+            isStreaming ? (
+              <div className="flex items-center gap-2 py-0.5 text-[11px] text-stone-500 dark:text-zinc-400">
+                <Loader2 className="h-3 w-3 animate-spin text-amber-500" />
+                <span>Decomposing research query into multi-hop sub-queries…</span>
+              </div>
+            ) : (
+              <div className="py-0.5 text-[11px] text-stone-500 dark:text-zinc-400">
+                Research stopped before retrieval hops completed.
+              </div>
+            )
           ) : (
             hops.map((hop) => (
               <div
@@ -448,8 +459,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 130)}px`;
   };
 
-  const suggestedQuestions =
-    activeDoc?.suggested_questions && activeDoc.suggested_questions.length > 0
+  const isAllLibraryMode =
+    chatMode === 'deep_research' && searchScope === 'all' && documents.length > 0;
+
+  const suggestedQuestions = isAllLibraryMode
+    ? [
+        `Compare the core methodologies and architectures across all ${documents.length} papers in the library.`,
+        'What key findings, benchmarks, or claims agree or conflict across these documents?',
+        'Synthesize a unified literature review with cross-paper page citations.',
+        'Identify shared limitations and open research questions across the library.',
+      ]
+    : activeDoc?.suggested_questions && activeDoc.suggested_questions.length > 0
       ? activeDoc.suggested_questions
       : activeDoc
         ? [
@@ -468,7 +488,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         onScroll={handleListScroll}
         className="flex-1 space-y-4 overflow-y-auto px-4 py-4"
       >
-        {!activeDoc ? (
+        {!activeDoc && !isAllLibraryMode ? (
           <div className="flex h-full flex-col items-center justify-center px-4 text-center">
             <Sparkles className="mb-2.5 h-6 w-6 text-amber-500/70" />
             <p className="text-xs font-medium text-stone-700 dark:text-zinc-300">
@@ -482,22 +502,54 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           <div className="flex h-full flex-col justify-center">
             <div className="mb-5">
               <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                <Sparkles className="h-3 w-3" />
-                Grounded Research Mode
+                {isAllLibraryMode ? (
+                  <>
+                    <Library className="h-3 w-3" />
+                    Cross-Library Deep Research
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3 w-3" />
+                    Grounded Research Mode
+                  </>
+                )}
               </div>
-              <h3 className="text-sm font-semibold tracking-tight text-stone-900 dark:text-zinc-100">
-                Ask anything about{' '}
-                <span className="text-amber-600 dark:text-amber-400">{activeDoc.title}</span>
-              </h3>
-              <p className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
-                Answers include clickable <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400">[p.X · #Y]</span> citations
-                that jump straight to the highlighted passage in the PDF.
-              </p>
+              {isAllLibraryMode ? (
+                <>
+                  <h3 className="text-sm font-semibold tracking-tight text-stone-900 dark:text-zinc-100">
+                    Cross-Library Deep Research{' '}
+                    <span className="text-amber-600 dark:text-amber-400">
+                      ({documents.length} {documents.length === 1 ? 'PDF' : 'PDFs'})
+                    </span>
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
+                    Multi-hop decomposition synthesizes evidence across all indexed papers with clickable{' '}
+                    <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400">
+                      [p.X · #doc_cY]
+                    </span>{' '}
+                    citations that jump directly to the matching PDF and bounding box.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h3 className="text-sm font-semibold tracking-tight text-stone-900 dark:text-zinc-100">
+                    Ask anything about{' '}
+                    <span className="text-amber-600 dark:text-amber-400">{activeDoc?.title}</span>
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
+                    Answers include clickable{' '}
+                    <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400">
+                      [p.X · #Y]
+                    </span>{' '}
+                    citations that jump straight to the highlighted passage in the PDF.
+                  </p>
+                </>
+              )}
             </div>
 
             <div className="space-y-2">
               <span className="block text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-zinc-500">
-                Suggested Questions
+                {isAllLibraryMode ? 'Suggested Cross-Paper Prompts' : 'Suggested Questions'}
               </span>
               {suggestedQuestions.map((q, idx) => (
                 <button
@@ -506,7 +558,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   onClick={() => onSendMessage(q)}
                   className="flex w-full items-start gap-2 rounded-xl border border-stone-200 bg-stone-50/70 px-3 py-2.5 text-left text-xs leading-snug text-stone-700 transition hover:border-amber-500/50 hover:bg-amber-500/5 hover:text-stone-950 dark:border-zinc-800/90 dark:bg-zinc-900/55 dark:text-zinc-300 dark:hover:border-amber-500/45 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
                 >
-                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500/80" />
+                  {isAllLibraryMode ? (
+                    <Compass className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500/80" />
+                  ) : (
+                    <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500/80" />
+                  )}
                   <span>{q}</span>
                 </button>
               ))}
@@ -577,9 +633,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           components={{
                             a: ({ href, children }) => {
                               if (href && href.startsWith('#citelens-cite-')) {
-                                const parts = href.replace('#citelens-cite-', '').split('-');
-                                const page = Number(parts[0]) || 1;
-                                const chunkNum = Number(parts[1]) || 0;
+                                const rest = href.slice('#citelens-cite-'.length);
+                                const dashIdx = rest.indexOf('-');
+                                const page = Number(dashIdx >= 0 ? rest.slice(0, dashIdx) : rest) || 1;
+                                const rawToken =
+                                  dashIdx >= 0 ? decodeURIComponent(rest.slice(dashIdx + 1)) : '';
+                                const isNumeric = /^\d+$/.test(rawToken);
+                                const chunkNum = isNumeric ? Number(rawToken) : 0;
+                                const rawChunkId =
+                                  rawToken && rawToken !== '0' ? rawToken : undefined;
                                 return (
                                   <button
                                     type="button"
@@ -588,10 +650,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                         page,
                                         chunkNum > 0 ? chunkNum : undefined,
                                         msg.evidence,
+                                        rawChunkId,
                                       )
                                     }
                                     className="mx-0.5 inline-flex -translate-y-[0.5px] cursor-pointer items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/12 px-1.5 py-[1px] font-mono text-[10.5px] font-semibold text-amber-700 transition hover:border-amber-400 hover:bg-amber-500 hover:text-zinc-950 dark:text-amber-300 dark:hover:text-zinc-950"
-                                    title={`Jump to page ${page}${chunkNum > 0 ? `, chunk #${chunkNum}` : ''}`}
+                                    title={`Jump to page ${page}${rawChunkId ? `, chunk #${rawChunkId}` : ''}`}
                                   >
                                     {children}
                                   </button>

@@ -66,8 +66,8 @@ export const ContextMeter: React.FC<ContextMeterProps> = ({
 
   const prefixLevel = telemetry.prefix_cache_status.toLowerCase();
   const prefixDotClass =
-    prefixLevel === 'cold' || prefixLevel === 'miss'
-      ? 'bg-zinc-400'
+    prefixLevel === 'volatile' || prefixLevel === 'cold' || prefixLevel === 'miss'
+      ? 'bg-amber-500'
       : 'bg-sky-500';
 
   return (
@@ -77,28 +77,28 @@ export const ContextMeter: React.FC<ContextMeterProps> = ({
         onClick={() => setExpanded((v) => !v)}
         className="w-full px-2.5 py-2 text-left transition hover:bg-stone-100/70 dark:hover:bg-zinc-900/60"
       >
-        {/* Top Row: Token Budget & Status Pills */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5">
-            <Activity className="h-3 w-3 text-stone-400 dark:text-zinc-500" />
-            <span className="font-mono text-[10.5px] font-medium text-stone-700 dark:text-zinc-300">
-              {formatNumber(telemetry.total_tokens)} / {formatNumber(maxTokens)} tok
+        {/* Top Row: Token Budget & Compact Status Pills (fits 1 line in 380px right pane) */}
+        <div className="flex items-center justify-between gap-1.5 whitespace-nowrap">
+          <div className="flex min-w-0 items-center gap-1">
+            <Activity className="h-3 w-3 shrink-0 text-stone-400 dark:text-zinc-500" />
+            <span className="truncate font-mono text-[10px] font-medium text-stone-700 dark:text-zinc-300">
+              {formatNumber(telemetry.total_tokens)}/{formatNumber(maxTokens)}
             </span>
-            <span className="font-mono text-[10px] text-stone-400 dark:text-zinc-500">
+            <span className="font-mono text-[9.5px] text-stone-400 dark:text-zinc-500">
               · {pct}%
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <span className="inline-flex items-center gap-1 rounded-full border border-stone-200/90 bg-white/80 px-1.5 py-0.5 text-[9.5px] font-medium text-stone-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-400">
               <span className={`h-1.5 w-1.5 rounded-full ${prefixDotClass}`} />
-              Prefix Cache: {capitalize(telemetry.prefix_cache_status)}
+              Cache: {capitalize(telemetry.prefix_cache_status)}
             </span>
 
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9.5px] font-medium ${rotBadgeClass}`}
             >
-              Context Rot: {capitalize(telemetry.context_rot_risk)}
+              Rot: {capitalize(telemetry.context_rot_risk)}
             </span>
 
             {expanded ? (
@@ -130,7 +130,7 @@ export const ContextMeter: React.FC<ContextMeterProps> = ({
       {/* Expandable Breakdown Details */}
       {expanded && (
         <div className="border-t border-stone-200/80 px-2.5 py-2 dark:border-zinc-800/80">
-          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-1.5">
             {segments.map((seg) => (
               <div
                 key={seg.key}

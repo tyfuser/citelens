@@ -18,6 +18,7 @@ import type {
 } from './types';
 
 const STORAGE_KEY = 'citelens.llm_settings.v1';
+const API_KEY_SESSION_KEY = 'citelens.llm_apikey.v1';
 
 export const DEFAULT_LLM_SETTINGS: LLMSettings = {
   baseUrl: '',
@@ -28,13 +29,46 @@ export const DEFAULT_LLM_SETTINGS: LLMSettings = {
 
 export function loadLLMSettings(): LLMSettings {
   try {
+    let apiKey = '';
+    try {
+      apiKey = sessionStorage.getItem(API_KEY_SESSION_KEY) ?? '';
+    } catch {
+      // ignore sessionStorage access errors
+    }
+
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_LLM_SETTINGS };
+    if (!raw) return { ...DEFAULT_LLM_SETTINGS, apiKey };
     const parsed = JSON.parse(raw) as Partial<LLMSettings>;
+
+    // Strip any legacy apiKey persisted in localStorage and migrate to sessionStorage
+    if (typeof parsed.apiKey === 'string') {
+      if (!apiKey && parsed.apiKey) {
+        apiKey = parsed.apiKey;
+        try {
+          sessionStorage.setItem(API_KEY_SESSION_KEY, apiKey);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        const sanitized = {
+          baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : '',
+          model: typeof parsed.model === 'string' ? parsed.model : '',
+          topK:
+            typeof parsed.topK === 'number' && parsed.topK >= 2 && parsed.topK <= 15
+              ? parsed.topK
+              : 6,
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
+      } catch {
+        // ignore
+      }
+    }
+
     return {
       baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : '',
       model: typeof parsed.model === 'string' ? parsed.model : '',
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+      apiKey,
       topK: typeof parsed.topK === 'number' && parsed.topK >= 2 && parsed.topK <= 15 ? parsed.topK : 6,
     };
   } catch {
@@ -44,9 +78,23 @@ export function loadLLMSettings(): LLMSettings {
 
 export function saveLLMSettings(settings: LLMSettings): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    const nonSecret = {
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      topK: settings.topK,
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(nonSecret));
   } catch {
     // ignore storage quota errors
+  }
+  try {
+    if (settings.apiKey.trim()) {
+      sessionStorage.setItem(API_KEY_SESSION_KEY, settings.apiKey);
+    } else {
+      sessionStorage.removeItem(API_KEY_SESSION_KEY);
+    }
+  } catch {
+    // ignore sessionStorage errors
   }
 }
 
@@ -101,6 +149,7 @@ export function normalizeChunk(raw: Record<string, unknown>, fallbackIndex = 0):
       : Number(String(chunkIdRaw).replace(/^.*_c/i, '').replace(/\D+/g, '')) || fallbackIndex;
 
   return {
+    id: raw.id !== undefined && raw.id !== null ? String(raw.id) : undefined,
     chunk_id: parsedId,
     page: Math.max(1, Number(raw.page ?? raw.page_num ?? raw.page_number ?? 1)),
     text: String(raw.text ?? raw.content ?? raw.snippet ?? ''),
@@ -334,7 +383,13 @@ export function normalizeContextTelemetry(raw: Record<string, unknown>): Context
   );
   const maxTokens = Math.max(
     1,
-    Number(raw.max_tokens ?? raw.budget_tokens ?? raw.context_window ?? 8192),
+    Number(
+      raw.max_context_tokens ??
+        raw.max_tokens ??
+        raw.budget_tokens ??
+        raw.context_window ??
+        8192,
+    ),
   );
 
   let utilizationPct: number;
@@ -348,12 +403,16 @@ export function normalizeContextTelemetry(raw: Record<string, unknown>): Context
   }
   utilizationPct = Math.max(0, Math.min(100, Math.round(utilizationPct * 10) / 10));
 
-  const prefixRaw = raw.prefix_cache_status ?? raw.prefix_cache ?? raw.cache_status;
+  const prefixRaw =
+    raw.prefix_cache_stable ??
+    raw.prefix_cache_status ??
+    raw.prefix_cache ??
+    raw.cache_status;
   const prefixCacheStatus =
     typeof prefixRaw === 'boolean'
       ? prefixRaw
         ? 'stable'
-        : 'cold'
+        : 'volatile'
       : String(prefixRaw ?? 'stable');
 
   const rotRaw = raw.context_rot_risk ?? raw.context_rot ?? raw.rot_risk;
@@ -383,7 +442,9 @@ export function normalizeContextTelemetry(raw: Record<string, unknown>): Context
     retained_chunks:
       raw.retained_chunks !== undefined && raw.retained_chunks !== null
         ? Number(raw.retained_chunks)
-        : undefined,
+        : raw.deduped_chunks_count !== undefined && raw.deduped_chunks_count !== null
+          ? Number(raw.deduped_chunks_count)
+          : undefined,
     history_turns:
       raw.history_turns !== undefined && raw.history_turns !== null
         ? Number(raw.history_turns)
@@ -441,7 +502,8 @@ export function normalizeResearchHop(
         : 'completed';
 
   const hits = Number(
-    raw.hits ??
+    raw.hits_count ??
+      raw.hits ??
       raw.hit_count ??
       raw.chunk_count ??
       (Array.isArray(raw.chunks) ? raw.chunks.length : 0),
@@ -469,6 +531,7 @@ export interface StreamChatCallbacks {
   onContextTelemetry?: (telemetry: ContextTelemetry) => void;
   onToken?: (delta: string) => void;
   onAudit?: (audit: GroundingAudit) => void;
+  onError?: (message: string) => void;
   onDone?: () => void;
 }
 
@@ -484,35 +547,47 @@ async function consumeSseStream(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  let currentEvent = 'message';
+  let eventName = 'message';
+  let dataLines: string[] = [];
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
-
-    let dataLines: string[] = [];
+  const processLines = (lines: string[]) => {
     for (const line of lines) {
       if (line === '') {
         if (dataLines.length > 0) {
-          onEvent(currentEvent, dataLines.join('\n'));
+          onEvent(eventName, dataLines.join('\n'));
           dataLines = [];
-          currentEvent = 'message';
         }
+        eventName = 'message';
+        continue;
+      }
+      if (line.startsWith(':')) {
         continue;
       }
       if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim();
+        eventName = line.slice(6).trim() || 'message';
       } else if (line.startsWith('data:')) {
         dataLines.push(line.slice(5).trimStart());
       }
     }
-    if (dataLines.length > 0) {
-      onEvent(currentEvent, dataLines.join('\n'));
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.length > 0) {
+        processLines(buffer.split(/\r?\n/));
+      }
+      if (dataLines.length > 0) {
+        onEvent(eventName, dataLines.join('\n'));
+        dataLines = [];
+      }
+      break;
     }
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    processLines(lines);
   }
 }
 
@@ -588,6 +663,13 @@ export async function streamChat(
     return;
   }
 
+  let doneDispatched = false;
+  const dispatchDone = () => {
+    if (doneDispatched) return;
+    doneDispatched = true;
+    callbacks.onDone?.();
+  };
+
   const processEvent = (eventType: string, dataStr: string) => {
     const trimmed = dataStr.trim();
     if (!trimmed || trimmed === '[DONE]') return;
@@ -609,7 +691,13 @@ export async function streamChat(
     const kind = String(obj.type ?? obj.event ?? eventType).toLowerCase();
 
     if (kind === 'error') {
-      throw new Error(String(obj.error ?? obj.message ?? 'Streaming error'));
+      const errMsg = String(obj.error ?? obj.message ?? 'Streaming error');
+      if (callbacks.onError) {
+        doneDispatched = true;
+        callbacks.onError(errMsg);
+        return;
+      }
+      throw new Error(errMsg);
     }
 
     if (kind === 'context_telemetry' || kind === 'telemetry' || kind === 'context_budget') {
@@ -680,12 +768,12 @@ export async function streamChat(
       if (auditObj && typeof auditObj === 'object') {
         callbacks.onAudit?.(normalizeAudit(auditObj));
       }
-      callbacks.onDone?.();
+      dispatchDone();
     }
   };
 
   await consumeSseStream(res.body, processEvent);
-  callbacks.onDone?.();
+  dispatchDone();
 }
 
 export async function streamDeepResearch(
@@ -696,32 +784,25 @@ export async function streamDeepResearch(
     question: string;
     history: Array<{ role: 'user' | 'assistant'; content: string }>;
     settings: LLMSettings;
+    maxSubqueries?: number;
     signal?: AbortSignal;
   },
   callbacks: StreamDeepResearchCallbacks,
 ): Promise<void> {
   const llmConfig = buildLLMConfigPayload(params.settings);
-  const targetDocIds =
-    params.scope === 'all'
-      ? params.docIds && params.docIds.length > 0
-        ? params.docIds
-        : undefined
-      : params.docId
-        ? [params.docId]
-        : undefined;
+  const topKPerHop = Math.max(1, Math.min(12, Math.round(params.settings.topK || 4)));
 
   const body: Record<string, unknown> = {
     query: params.question,
     scope: params.scope,
     doc_id: params.scope === 'current' ? params.docId ?? undefined : undefined,
-    doc_ids: targetDocIds,
-    history: params.history.slice(-8),
-    top_k: params.settings.topK,
+    max_subqueries: params.maxSubqueries ?? 3,
+    top_k_per_hop: topKPerHop,
   };
   if (llmConfig) {
-    if (llmConfig.base_url) body.base_url = llmConfig.base_url;
-    if (llmConfig.model) body.model = llmConfig.model;
-    if (llmConfig.api_key) body.api_key = llmConfig.api_key;
+    if (llmConfig.base_url) body.llm_base_url = llmConfig.base_url;
+    if (llmConfig.model) body.llm_model = llmConfig.model;
+    if (llmConfig.api_key) body.llm_api_key = llmConfig.api_key;
   }
 
   const res = await fetch('/api/research/stream', {
@@ -782,6 +863,12 @@ export async function streamDeepResearch(
   }
 
   let hopCounter = 0;
+  let doneDispatched = false;
+  const dispatchDone = () => {
+    if (doneDispatched) return;
+    doneDispatched = true;
+    callbacks.onDone?.();
+  };
 
   const processEvent = (eventType: string, dataStr: string) => {
     const trimmed = dataStr.trim();
@@ -804,7 +891,13 @@ export async function streamDeepResearch(
     const kind = String(obj.type ?? obj.event ?? eventType).toLowerCase();
 
     if (kind === 'error') {
-      throw new Error(String(obj.error ?? obj.message ?? 'Deep Research streaming error'));
+      const errMsg = String(obj.error ?? obj.message ?? 'Deep Research streaming error');
+      if (callbacks.onError) {
+        doneDispatched = true;
+        callbacks.onError(errMsg);
+        return;
+      }
+      throw new Error(errMsg);
     }
 
     if (kind === 'plan' || kind === 'research_plan') {
@@ -874,12 +967,12 @@ export async function streamDeepResearch(
       if (auditObj && typeof auditObj === 'object') {
         callbacks.onAudit?.(normalizeAudit(auditObj));
       }
-      callbacks.onDone?.();
+      dispatchDone();
     }
   };
 
   await consumeSseStream(res.body, processEvent);
-  callbacks.onDone?.();
+  dispatchDone();
 }
 
 export const FALLBACK_MCP_CONFIG: McpConfigResponse = {
@@ -896,10 +989,20 @@ export const FALLBACK_MCP_CONFIG: McpConfigResponse = {
     },
   },
   tools: [
-    { name: 'list_documents', description: 'List all indexed PDFs in your local CiteLens library' },
-    { name: 'search_library', description: 'Hybrid BM25 + BGE semantic search with page & bbox citations' },
-    { name: 'deep_research', description: 'Multi-hop agentic decomposition & cross-document synthesis' },
-    { name: 'get_document_chunks', description: 'Inspect extracted PDF chunks and normalized bounding boxes' },
+    {
+      name: 'list_papers',
+      description: 'List all indexed PDF papers in the local CiteLens SQLite library.',
+    },
+    {
+      name: 'search_papers',
+      description:
+        'Run hybrid BM25 + dense RRF search across one or all indexed PDFs with exact page & bbox citations.',
+    },
+    {
+      name: 'verify_claim',
+      description:
+        'Retrieve top evidence for a claim from a paper and run numeric, polarity, and citation verification.',
+    },
   ],
 };
 

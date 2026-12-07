@@ -252,7 +252,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               htmlFor="citelens-api-key"
               className="mb-1 block text-[11px] font-medium text-stone-700 dark:text-zinc-300"
             >
-              API Key <span className="font-normal text-stone-400 dark:text-zinc-500">(stored locally in browser)</span>
+              API Key <span className="font-normal text-stone-400 dark:text-zinc-500">(session-only, cleared when tab closes)</span>
             </label>
             <div className="relative">
               <input

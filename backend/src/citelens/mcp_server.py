@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, TextIO
 
 from .store import CiteLensStore
 from .verifier import CITATION_PATTERN, verify_answer
+
+logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {
@@ -81,7 +84,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 
 def build_mcp_config(data_dir: Path | None = None) -> dict[str, Any]:
-    """Return a ready-to-paste mcpServers JSON configuration snippet for MCP clients."""
+    """Return a ready-to-paste mcpServers JSON configuration snippet and real tool catalog."""
     src_dir = Path(__file__).resolve().parents[1]
     env: dict[str, str] = {"PYTHONPATH": str(src_dir)}
     if data_dir is not None:
@@ -94,7 +97,11 @@ def build_mcp_config(data_dir: Path | None = None) -> dict[str, Any]:
                 "args": ["-m", "citelens.mcp_server"],
                 "env": env,
             }
-        }
+        },
+        "tools": [
+            {"name": t["name"], "description": t["description"]}
+            for t in TOOL_DEFINITIONS
+        ],
     }
 
 
@@ -256,7 +263,7 @@ class CiteLensMCPServer:
 
         method = message.get("method")
         req_id = message.get("id")
-        params = message.get("params") or {}
+        raw_params = message.get("params")
 
         if not isinstance(method, str):
             if req_id is None:
@@ -267,8 +274,12 @@ class CiteLensMCPServer:
         if method.startswith("notifications/") or req_id is None:
             return None
 
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return _jsonrpc_error(req_id, -32602, "Invalid params: must be an object")
+        params: dict[str, Any] = raw_params or {}
+
         if method == "initialize":
-            client_version = params.get("protocolVersion") if isinstance(params, dict) else None
+            client_version = params.get("protocolVersion")
             protocol_version = str(client_version) if isinstance(client_version, str) and client_version else MCP_PROTOCOL_VERSION
             return _jsonrpc_result(
                 req_id,
@@ -286,12 +297,11 @@ class CiteLensMCPServer:
             return _jsonrpc_result(req_id, {"tools": TOOL_DEFINITIONS})
 
         if method == "tools/call":
-            if not isinstance(params, dict):
-                return _jsonrpc_error(req_id, -32602, "Invalid params")
             tool_name = params.get("name")
-            arguments = params.get("arguments") or {}
-            if not isinstance(arguments, dict):
+            raw_arguments = params.get("arguments")
+            if raw_arguments is not None and not isinstance(raw_arguments, dict):
                 return _jsonrpc_error(req_id, -32602, "Tool arguments must be an object")
+            arguments: dict[str, Any] = raw_arguments or {}
 
             if tool_name == "list_papers":
                 return _jsonrpc_result(req_id, self._call_list_papers())
@@ -328,7 +338,12 @@ class CiteLensMCPServer:
                 out_stream.flush()
                 continue
 
-            response = self.handle_message(msg)
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            try:
+                response = self.handle_message(msg)
+            except Exception:
+                logger.exception("Unhandled error while processing MCP message")
+                response = _jsonrpc_error(req_id, -32603, "Internal server error")
             if response is not None:
                 out_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
                 out_stream.flush()

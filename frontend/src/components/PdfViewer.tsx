@@ -392,10 +392,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     if (!activeHighlight || !activeDoc || !pdfDoc || activeHighlight.doc_id !== activeDoc.doc_id) return;
     setShowHighlight(true);
     const yMid = (activeHighlight.bbox[1] + activeHighlight.bbox[3]) / 2;
-    const timer = window.setTimeout(() => {
-      scrollToPage(activeHighlight.page, yMid);
-    }, 60);
-    return () => window.clearTimeout(timer);
+    let innerRafId = 0;
+    const rafId = window.requestAnimationFrame(() => {
+      innerRafId = window.requestAnimationFrame(() => {
+        scrollToPage(activeHighlight.page, yMid);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (innerRafId) window.cancelAnimationFrame(innerRafId);
+    };
   }, [activeHighlight, activeHighlight?.nonce, activeDoc, pdfDoc, scrollToPage]);
 
   const handleZoomOut = () => setScale((s) => Math.max(0.5, Number((s - 0.15).toFixed(2))));

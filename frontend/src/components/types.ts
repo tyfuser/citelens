@@ -58,6 +58,7 @@ export interface McpConfigResponse {
 }
 
 export interface EvidenceChunk {
+  id?: string;
   chunk_id: number;
   page: number;
   text: string;

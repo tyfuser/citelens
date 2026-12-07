@@ -117,22 +117,41 @@ def _resolve_cited_chunks(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Resolve every (page, chunk_ref) citation strictly; return (matched_chunks, error_reason)."""
     by_id: dict[str, dict[str, Any]] = {}
-    by_index: dict[str, dict[str, Any]] = {}
+    by_index: dict[str, list[dict[str, Any]]] = {}
+    doc_ids: set[str] = set()
     for ch in chunks:
+        did = ch.get("doc_id")
+        if did:
+            doc_ids.add(str(did))
         cid = str(ch.get("id", ""))
         if cid:
             by_id[cid.lower()] = ch
         cidx = ch.get("chunk_index")
         if cidx is not None:
-            by_index[str(cidx)] = ch
+            by_index.setdefault(str(cidx), []).append(ch)
+
+    is_multi_doc = len(doc_ids) > 1
 
     matched: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for page_str, ref in citations:
         key = ref.strip().lower()
-        target = by_id.get(key) or by_index.get(key)
-        if target is None and key.startswith("c") and key[1:].isdigit():
-            target = by_index.get(key[1:])
+        target = by_id.get(key)
+        if target is None:
+            idx_key: str | None = None
+            if key.isdigit():
+                idx_key = key
+            elif key.startswith("c") and key[1:].isdigit():
+                idx_key = key[1:]
+            if idx_key is not None:
+                candidates = by_index.get(idx_key, [])
+                if candidates:
+                    if is_multi_doc or len(candidates) > 1:
+                        return (
+                            [],
+                            "Ambiguous numeric citation in multi-document context; use full chunk ID",
+                        )
+                    target = candidates[0]
         if target is None:
             return [], f"Cited chunk ID #{ref} not found in retrieved passages"
         if page_str is not None:

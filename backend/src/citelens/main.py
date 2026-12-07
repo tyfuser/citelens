@@ -187,7 +187,7 @@ def create_app(
 
         if req.base_url:
             try:
-                validate_base_url(req.base_url)
+                await run_in_threadpool(validate_base_url, req.base_url)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -223,9 +223,11 @@ def create_app(
                     yield _sse_event("token", {"token": tok})
             except Exception:
                 logger.exception("LLM stream failed for doc_id=%s", req.doc_id)
-                err_msg = "\n\n[LLM stream failed; please check model settings.]"
-                tokens.append(err_msg)
-                yield _sse_event("token", {"token": err_msg})
+                yield _sse_event(
+                    "error",
+                    {"message": "LLM stream failed; please check model settings."},
+                )
+                return
 
             full_answer = "".join(tokens)
             verification = verify_answer(full_answer, retrieved)
@@ -268,7 +270,7 @@ def create_app(
 
         if req.llm_base_url:
             try:
-                validate_base_url(req.llm_base_url)
+                await run_in_threadpool(validate_base_url, req.llm_base_url)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 

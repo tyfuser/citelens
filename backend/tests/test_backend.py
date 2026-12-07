@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from citelens.llm import stream_chat_answer, validate_base_url
 from citelens.main import create_app
 from citelens.mcp_server import CiteLensMCPServer
 from citelens.pdf_parser import parse_pdf_bytes
+from citelens.research import decompose_query_deterministic, execute_research_pipeline, plan_subqueries
 from citelens.sample_pdf import SAMPLE_FILENAME
 from citelens.store import CiteLensStore, HashedNgramEmbedder
 from citelens.verifier import verify_answer
@@ -879,3 +881,235 @@ def test_mcp_config_and_stdio_server_tools(client: TestClient, tmp_path: Path) -
     assert by_id[6]["isError"] is False
     assert verify_bad["verified"] is False
     assert verify_bad["grounded_ratio"] == 0.0
+
+
+def test_ssrf_ipv4_mapped_ipv6_and_fail_closed_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CITELENS_ALLOW_LOCAL_LLM", raising=False)
+
+    # IPv4-mapped IPv6 metadata & private addresses must be blocked
+    with pytest.raises(ValueError):
+        validate_base_url("http://[::ffff:169.254.169.254]/latest/meta-data/")
+    with pytest.raises(ValueError):
+        validate_base_url("http://[::ffff:10.0.0.1]:8080/v1")
+    with pytest.raises(ValueError):
+        validate_base_url("http://[::ffff:127.0.0.1]:9999/v1")
+
+    # DNS failure must fail closed (raise ValueError instead of passing through)
+    def _raise_gaierror(*_args: Any, **_kwargs: Any) -> Any:
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _raise_gaierror)
+    with pytest.raises(ValueError, match="Could not resolve host"):
+        validate_base_url("https://unresolvable.invalid.example/v1")
+
+
+def test_verifier_rejects_ambiguous_numeric_citation_in_multi_doc() -> None:
+    multi_doc_chunks = [
+        {
+            "id": "docA_c0",
+            "doc_id": "docA",
+            "chunk_index": 0,
+            "page": 1,
+            "text": "Paged KV management reduces peak GPU memory fragmentation by 64.2%.",
+        },
+        {
+            "id": "docB_c0",
+            "doc_id": "docB",
+            "chunk_index": 0,
+            "page": 1,
+            "text": "Adaptive SRAM caching reduces tail latency by 42% on mobile NPUs.",
+        },
+    ]
+
+    # Bare numeric #0 is ambiguous across docA and docB -> must be rejected
+    ambiguous_answer = "Paged KV management reduces peak GPU memory fragmentation by 64.2% [p.1 · #0]."
+    res_ambig = verify_answer(ambiguous_answer, multi_doc_chunks)
+    assert res_ambig["verified"] is False
+    assert res_ambig["claims"][0]["grounded"] is False
+    assert "ambiguous numeric citation" in res_ambig["claims"][0]["reason"].lower()
+
+    # Full chunk ID resolves unambiguously -> verified
+    full_id_answer = "Paged KV management reduces peak GPU memory fragmentation by 64.2% [p.1 · #docA_c0]."
+    res_ok = verify_answer(full_id_answer, multi_doc_chunks)
+    assert res_ok["verified"] is True
+    assert res_ok["grounded_ratio"] == 1.0
+
+
+def test_research_per_hop_reservation_prevents_rrf_starvation_and_query_ordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    # 1. User topic terms appear BEFORE aspect keywords in deterministic decomposition
+    sub_qs = decompose_query_deterministic("PagedAttention KV cache fragmentation", max_subqueries=3)
+    assert len(sub_qs) == 3
+    for sq in sub_qs:
+        assert sq.startswith("PagedAttention KV cache fragmentation")
+
+    # 2. Per-hop top-1 reservation prevents generic shared chunks from starving hop-4's unique top-1
+    shared_chunks = [
+        {
+            "id": f"doc1_c{i}",
+            "doc_id": "doc1",
+            "doc_title": "Synthetic Paper",
+            "chunk_index": i,
+            "page": 1,
+            "bbox": [0.1, 0.1, 0.9, 0.2],
+            "text": f"Generic abstract passage {i} repeated across hops.",
+            "score": 0.05,
+        }
+        for i in range(12)
+    ]
+    rare_hop4_top1 = {
+        "id": "doc1_c99",
+        "doc_id": "doc1",
+        "doc_title": "Synthetic Paper",
+        "chunk_index": 99,
+        "page": 4,
+        "bbox": [0.1, 0.5, 0.9, 0.6],
+        "text": "Critical limitation: overhead reaches 11.5% when batch size exceeds 128.",
+        "score": 0.04,
+    }
+
+    class _StarvationStore:
+        def __init__(self) -> None:
+            self.hop_calls = 0
+
+        def search_hybrid(self, doc_id: str, query: str, top_k: int) -> list[dict[str, Any]]:
+            self.hop_calls += 1
+            if self.hop_calls <= 3:
+                # Hops 1-3 all return the exact same 12 generic chunks, giving them 3x RRF score
+                return list(shared_chunks[:top_k])
+            # Hop 4 returns rare_hop4_top1 at rank 1 (only 1x RRF score) + 11 generic chunks
+            return [rare_hop4_top1] + list(shared_chunks[: max(0, top_k - 1)])
+
+    async def _collect() -> list[tuple[str, dict[str, Any]]]:
+        evts: list[tuple[str, dict[str, Any]]] = []
+        async for item in execute_research_pipeline(
+            _StarvationStore(),  # type: ignore[arg-type]
+            query="Analyze limitations and overhead",
+            doc_id="doc1",
+            scope="current",
+            max_subqueries=4,
+            top_k_per_hop=12,
+        ):
+            evts.append(item)
+        return evts
+
+    events = asyncio.run(_collect())
+    retrieval_chunks = next(payload["chunks"] for name, payload in events if name == "retrieval")
+    retrieved_ids = {c["id"] for c in retrieval_chunks}
+    assert len(retrieval_chunks) == 12
+    assert "doc1_c99" in retrieved_ids
+
+    # 3. Context telemetry reflects high rot risk when > 10 chunks are pooled
+    tel = next(payload for name, payload in events if name == "context_telemetry")
+    assert tel["deduped_chunks_count"] == 12
+    assert tel["context_rot_risk"] == "high"
+
+    # 4. Deduplicate LLM-generated sub-queries case-insensitively
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "sub_queries": [
+                                        "How does KV paging work?",
+                                        "how does kv paging work",
+                                        "What are the Recall@5 benchmarks?",
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, *args: Any, **kwargs: Any) -> _FakeResp:
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    deduped, mode = asyncio.run(
+        plan_subqueries("KV paging", max_subqueries=3, base_url="http://localhost:11434/v1")
+    )
+    assert mode == "llm"
+    assert deduped == ["How does KV paging work?", "What are the Recall@5 benchmarks?"]
+
+
+def test_mcp_config_tools_catalog_and_stdio_runtime_error_resilience(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. GET /api/mcp/config includes the real tools catalog
+    cfg = client.get("/api/mcp/config").json()
+    assert "tools" in cfg
+    tools = cfg["tools"]
+    assert [t["name"] for t in tools] == ["list_papers", "search_papers", "verify_claim"]
+    assert all(isinstance(t["description"], str) and len(t["description"]) > 10 for t in tools)
+
+    # 2. Runtime error in handle_message returns JSON-RPC -32603 without crashing run_stdio
+    store = CiteLensStore(data_dir=tmp_path / "mcp_err_data", embedder=HashedNgramEmbedder())
+    server = CiteLensMCPServer(store=store)
+
+    def _boom() -> list[dict[str, Any]]:
+        raise RuntimeError("SQLite database is locked")
+
+    monkeypatch.setattr(store, "list_documents", _boom)
+
+    requests_lines = [
+        json.dumps([1, 2, 3]),  # non-dict -> -32600
+        json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": "not-a-dict"}),  # -32602
+        json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "list_papers", "arguments": {}}}),  # raises -> -32603
+        json.dumps({"jsonrpc": "2.0", "id": 12, "method": "ping"}),  # server still alive!
+    ]
+    stdin_buf = io.StringIO("\n".join(requests_lines) + "\n")
+    stdout_buf = io.StringIO()
+    server.run_stdio(stdin=stdin_buf, stdout=stdout_buf)
+
+    responses = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+    assert len(responses) == 4
+    assert responses[0]["error"]["code"] == -32600
+    assert responses[1]["id"] == 10 and responses[1]["error"]["code"] == -32602
+    assert responses[2]["id"] == 11 and responses[2]["error"]["code"] == -32603
+    assert responses[3] == {"jsonrpc": "2.0", "id": 12, "result": {}}
+
+
+def test_chat_stream_emits_error_event_on_llm_failure(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample_id = client.get("/api/documents").json()["documents"][0]["id"]
+
+    async def _failing_stream_chat(*_args: Any, **_kwargs: Any):
+        async def _gen():
+            yield "partial"
+            raise RuntimeError("upstream connection reset")
+
+        return "llm", _gen()
+
+    monkeypatch.setattr("citelens.main.stream_chat_answer", _failing_stream_chat)
+    resp = client.post(
+        "/api/chat/stream",
+        json={"doc_id": sample_id, "query": "What is Recall@5?", "top_k": 3},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    event_names = [name for name, _ in events]
+    assert "error" in event_names
+    assert "done" not in event_names
+    assert "verification" not in event_names
